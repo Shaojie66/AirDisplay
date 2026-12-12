@@ -21,7 +21,10 @@ final class StreamClient {
     }
 
     var onState: ((State) -> Void)?
-    var onPixelBuffer: ((CVPixelBuffer) -> Void)?
+    var onVideo: ((VideoDecoder.Output) -> Void)?
+    var onOverlay: ((OverlayHeader, Data) -> Void)?
+    var onReset: (() -> Void)?
+    private var baseNumber: UInt64?
     /// 最近一帧的宽高比（用来把鼠标位置换算到画面里）
     private(set) var videoAspect: CGFloat?
 
@@ -39,7 +42,7 @@ final class StreamClient {
 
     // 统计（只在 queue 上改）
     private var windowStart = Clock.nowNs()
-    private var frames = 0, bytes = 0, decSum = 0.0, latSum = 0.0, latMax = 0.0, latCount = 0
+    private var frames = 0, patchCount = 0, bytes = 0, decSum = 0.0, latSum = 0.0, latMax = 0.0, latCount = 0
     private var lastRtt: Double?
 
     private(set) var state: State = .searching(hint: "") {
@@ -52,7 +55,10 @@ final class StreamClient {
 
     init() {
         decoder.onDecoded = { [weak self] out in self?.handleDecoded(out) }
-        decoder.onNeedKeyframe = { [weak self] in self?.requestKeyframe() }
+        decoder.onNeedKeyframe = { [weak self] in
+            self?.baseNumber = nil
+            self?.requestKeyframe()
+        }
     }
 
     func start() {
@@ -99,6 +105,8 @@ final class StreamClient {
         let ifName = iface?.name ?? "任意网卡"
         Log.info("连接 \(endpoint) 经由 \(ifName)")
         state = .connecting(ifName)
+        // 首次硬件探测可能耗时，先完成再连接，避免错过 Sender 的 hello 时限。
+        let caps = VideoDecoder.supportsHEVC444 ? ControlMessage.Capability.hevc444 : 0
         let c = NWConnection(to: endpoint, using: AirNet.tcpParameters(requiredInterface: iface))
         connection = c
         c.stateUpdateHandler = { [weak self, weak c] s in
@@ -111,9 +119,8 @@ final class StreamClient {
                 self.resetStats()
                 self.startReading(c)
                 // 先报能力，发送端据此决定用不用 4:4:4
-                let caps = VideoDecoder.supportsHEVC444 ? ControlMessage.Capability.hevc444 : 0
                 Log.info("本机硬件解码 HEVC 4:4:4：\(caps != 0 ? "支持" : "不支持")")
-                c.send(content: ControlMessage(kind: .hello, a: caps).encoded(), completion: .contentProcessed { _ in })
+                c.send(content: ControlMessage(kind: .hello, a: caps | ControlMessage.Capability.overlays).encoded(), completion: .contentProcessed { _ in })
                 self.startPing(c)
                 self.requestKeyframe()
             case .failed(let e):
@@ -151,6 +158,8 @@ final class StreamClient {
         pingTimer?.cancel()
         pingTimer = nil
         decoder.invalidate()
+        baseNumber = nil
+        DispatchQueue.main.async { self.onReset?() }
         syncSamples.removeAll()
         clockOffset = nil
         state = .searching(hint: "连接断开，正在重连…")
@@ -162,12 +171,21 @@ final class StreamClient {
 
     private func startReading(_ c: NWConnection) {
         let r = MessageReader(connection: c, onMessage: { [weak self] msg in
-            guard let self else { return }
+            guard let self, self.connection === c else { return }
             switch msg {
             case .frame(let f, let n):
                 self.frames += 1
                 self.bytes += n
+                self.baseNumber = nil
                 self.decoder.decode(f)
+            case .overlay(let h, let data):
+                self.bytes += WireFormat.headerSize + h.wireCount
+                if h.kind == .patch { self.patchCount += 1 }
+                if h.kind == .patch && self.baseNumber != h.base {
+                    self.requestKeyframe()
+                    return
+                }
+                DispatchQueue.main.async { self.onOverlay?(h, data) }
             case .control(let m):
                 if m.kind == .pong { self.handlePong(m) }
             case .input:
@@ -221,7 +239,8 @@ final class StreamClient {
 
     private func handleDecoded(_ out: VideoDecoder.Output) {
         if out.header.height > 0 { videoAspect = CGFloat(out.header.width) / CGFloat(out.header.height) }
-        onPixelBuffer?(out.pixelBuffer)
+        baseNumber = out.header.frameNumber
+        DispatchQueue.main.async { self.onVideo?(out) }
         decSum += out.decodeMs
         if let off = clockOffset {
             let senderNow = Int64(bitPattern: Clock.nowNs()) + off
@@ -232,7 +251,7 @@ final class StreamClient {
 
     private func resetStats() {
         windowStart = Clock.nowNs()
-        frames = 0; bytes = 0; decSum = 0; latSum = 0; latMax = 0; latCount = 0
+        frames = 0; patchCount = 0; bytes = 0; decSum = 0; latSum = 0; latMax = 0; latCount = 0
     }
 
     /// 取出这段时间的统计并清零（在主线程调用）
@@ -240,7 +259,7 @@ final class StreamClient {
         queue.sync {
             let secs = max(Double(Clock.nowNs() - windowStart) / 1e9, 0.001)
             var s = Stats()
-            s.fps = Double(frames) / secs
+            s.fps = Double(frames + patchCount) / secs
             s.mbps = Double(bytes) * 8 / secs / 1e6
             s.decodeMs = frames > 0 ? decSum / Double(frames) : 0
             if latCount > 0 { s.latencyMs = latSum / Double(latCount); s.latencyMaxMs = latMax }

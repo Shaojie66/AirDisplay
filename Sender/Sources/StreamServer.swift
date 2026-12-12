@@ -64,6 +64,10 @@ final class StreamServer: @unchecked Sendable {
     var onInput: ((InputEvent) -> Void)?
     /// 接收端断开或被顶替：用来让键鼠注入补发抬起事件
     var onInputPeerGone: (() -> Void)?
+    private var peerOverlays = false
+    private var lastSent: UInt64?
+    private var cursorTask: Task<Void, Never>?
+    private var cursorBusy = false
     private var peerSupports444 = false
     private var helloTimeout: DispatchWorkItem?
     private var streamingPeer: (peer: String, interface: String)?
@@ -138,6 +142,7 @@ final class StreamServer: @unchecked Sendable {
                     self.stopStreaming(reason: "新接收端顶替")
                 }
                 self.connection = c
+                self.peerOverlays = false
                 self.peerSupports444 = false
                 self.streamingPeer = ("\(c.endpoint)", name)
                 self.startReading(c)
@@ -187,6 +192,7 @@ final class StreamServer: @unchecked Sendable {
             case .pong:
                 break
             case .hello:
+                self.peerOverlays = m.a & ControlMessage.Capability.overlays != 0
                 self.peerSupports444 = m.a & ControlMessage.Capability.hevc444 != 0
                 Log.info("接收端能力：HEVC 4:4:4 \(self.peerSupports444 ? "支持" : "不支持")")
                 self.helloTimeout?.cancel()
@@ -247,6 +253,9 @@ final class StreamServer: @unchecked Sendable {
         guard let ticket = gate.ticket, !suspended, !starting else { return }
         generation &+= 1
         let run = generation, previousStop = stopTask
+        let overlays = peerOverlays
+        lastSent = nil
+        cursorBusy = false
         starting = true
         startupTask = Task { @MainActor [self] in
             do {
@@ -272,11 +281,26 @@ final class StreamServer: @unchecked Sendable {
                     return true
                 }
                 guard installed else { return }
-                let stats = self.stats
-                capturer.onFrame = { [weak enc, gate] f in
-                    guard gate.isCurrent(ticket) else { return }
-                    stats.addCaptured(arrivalDelayMs: 0)
-                    enc?.encode(f.pixelBuffer, pts: f.pts, captureNs: Clock.nowNs())
+                let cursor = overlays && NSCursor.currentSystem != nil
+                let patches = overlays ? PatchSource() : nil
+                capturer.onFrame = { [weak self, weak enc, gate] f in
+                    guard let self, let enc, gate.isCurrent(ticket) else { return }
+                    self.stats.addCaptured(arrivalDelayMs: 0)
+                    let now = Clock.nowNs()
+                    // 已提交的视频编码可能还在异步回调中。只有最后一次提交已经上网才可绕过编码。
+                    if let patches, !enc.needsKeyframe, enc.frameNumber > 0 {
+                        let base = enc.frameNumber - 1
+                        if self.queue.sync(execute: { self.canPatch(base, run: run, ticket: ticket) }),
+                           let packet = patches.packet(f.pixelBuffer, changes: f.changes, base: base),
+                           self.queue.sync(execute: {
+                               guard self.canPatch(base, run: run, ticket: ticket), !enc.needsKeyframe,
+                                     let c = self.connection else { return false }
+                               self.transmitOverlay(packet, on: c, run: run, isCursor: false)
+                               return true
+                           }) { return }
+                    }
+                    patches?.reset()
+                    enc.encode(f.pixelBuffer, pts: f.pts, captureNs: now)
                 }
                 capturer.onStopped = { [weak self] _ in
                     guard let self else { return }
@@ -287,10 +311,12 @@ final class StreamServer: @unchecked Sendable {
                     }
                 }
                 _ = stats.take()
-                try await capturer.start(displayID: id, pixelWidth: w, pixelHeight: h, fps: Int(config.refreshRate), chroma444: use444)
+                try await capturer.start(displayID: id, pixelWidth: w, pixelHeight: h, fps: Int(config.refreshRate), chroma444: use444, separateCursor: cursor)
+                let source = cursor ? CursorSource(display: id, width: w, height: h) : nil
                 self.queue.async {
                     guard self.generation == run, self.gate.isCurrent(ticket), !self.suspended else { return }
                     self.starting = false
+                    if let source { self.startCursor(source, run: run, ticket: ticket) }
                     if self.deliveredFrame { self.gate.streamReady(ticket) }
                     self.setState(.streaming(peer: peer, interface: interface))
                 }
@@ -313,6 +339,7 @@ final class StreamServer: @unchecked Sendable {
     private func stopStreaming(reason: String) -> Task<Void, Error> {
         generation &+= 1
         let run = generation, startup = startupTask, previous = stopTask, gateEpoch = gate.epoch
+        cursorTask?.cancel(); cursorTask = nil
         startupTask = nil; starting = false; deliveredFrame = false
         gate.disableInput { onInputPeerGone?() }
         Log.info("停止推流：\(reason)")
@@ -365,6 +392,7 @@ final class StreamServer: @unchecked Sendable {
                 droppedSinceKeyframe = false
                 keyframeRequested = false
             }
+            lastSent = out.frame.header.frameNumber
             let wire = out.frame.serialized()
             stats.addEncoded(bytes: wire.count, ms: out.encodeMs, keyframe: key)
             inFlight += 1
@@ -392,6 +420,39 @@ final class StreamServer: @unchecked Sendable {
         guard droppedSinceKeyframe, !keyframeRequested, let encoder else { return }
         keyframeRequested = true
         encoder.requestKeyframe()
+    }
+
+    private func canPatch(_ base: UInt64, run: UInt64, ticket: UInt64) -> Bool {
+        generation == run && gate.isCurrent(ticket) && !suspended && deliveredFrame &&
+            lastSent == base && !droppedSinceKeyframe && inFlight < maxInFlight
+    }
+
+    private func startCursor(_ source: CursorSource, run: UInt64, ticket: UInt64) {
+        cursorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.gate.isCurrent(ticket) else { return }
+                if self.queue.sync(execute: { self.generation == run && self.deliveredFrame && !self.cursorBusy }),
+                   let packet = source.sample() {
+                    self.queue.async {
+                        guard self.generation == run, self.gate.isCurrent(ticket), !self.suspended,
+                              let c = self.connection else { return }
+                        self.transmitOverlay(packet, on: c, run: run, isCursor: true)
+                    }
+                }
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            }
+        }
+    }
+
+    private func transmitOverlay(_ packet: Data, on c: NWConnection, run: UInt64, isCursor: Bool) {
+        if isCursor { cursorBusy = true } else { inFlight += 1 }
+        stats.addOverlay(bytes: packet.count)
+        c.send(content: packet, completion: .contentProcessed { [weak self] error in
+            guard let self, self.generation == run, self.connection === c else { return }
+            if isCursor { self.cursorBusy = false } else { self.inFlight -= 1 }
+            if error != nil { c.cancel(); return }
+            if self.inFlight < self.maxInFlight { self.requestKeyframeOnceAfterDrop() }
+        })
     }
 
     private func send(_ data: Data, on c: NWConnection) {

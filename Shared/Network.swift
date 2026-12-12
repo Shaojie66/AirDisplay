@@ -34,6 +34,7 @@ enum AirNet {
 ///   magic u32 "ADC1" | type u8 | pad 3 | a u64 | b u64 | pad 8
 struct ControlMessage {
     enum Capability {
+        static let overlays: UInt64 = 1 << 1
         static let hevc444: UInt64 = 1 << 0
     }
 
@@ -44,7 +45,7 @@ struct ControlMessage {
         case ping = 2
         /// 发送端 → 接收端：a = 原样带回的接收端时间，b = 发送端时间
         case pong = 3
-        /// 接收端 → 发送端，连上后第一条：a = 能力位（bit0 = 能硬件解 HEVC 4:4:4）
+        /// 接收端 → 发送端，连上后第一条：a = 能力位（bit0 = 能硬件解 HEVC 4:4:4，bit1 = 支持叠加）
         case hello = 4
     }
 
@@ -92,6 +93,7 @@ final class MessageReader {
     enum Message {
         case control(ControlMessage)
         case input(InputEvent)
+        case overlay(OverlayHeader, Data)
         case frame(EncodedFrame, wireBytes: Int)
     }
 
@@ -121,6 +123,8 @@ final class MessageReader {
             } else if InputEvent.isInput(data) {
                 if let ev = InputEvent(data) { self.onMessage(.input(ev)) }
                 self.readHeader()
+            } else if let overlay = OverlayHeader.parse(data) {
+                self.readOverlay(overlay)
             } else if let header = FrameHeader(data) {
                 self.readPayload(header)
             } else {
@@ -128,6 +132,22 @@ final class MessageReader {
                                      userInfo: [NSLocalizedDescriptionKey: "收到无法识别的数据，断开"]))
             }
             if done { self.onClose(nil) }
+        }
+    }
+
+    private func readOverlay(_ header: OverlayHeader) {
+        let n = header.wireCount
+        guard n > 0 else {
+            onMessage(.overlay(header, Data()))
+            readHeader()
+            return
+        }
+        connection.receive(minimumIncompleteLength: n, maximumLength: n) { [weak self] data, _, done, error in
+            guard let self else { return }
+            guard let data, data.count == n, error == nil else { self.onClose(error); return }
+            guard let rgba = header.unpack(data) else { self.onClose(nil); return }
+            self.onMessage(.overlay(header, rgba))
+            if done { self.onClose(nil) } else { self.readHeader() }
         }
     }
 

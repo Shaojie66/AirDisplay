@@ -45,7 +45,7 @@
    - 默认模式：1440×932 点 @2x，即 2880×1864 像素，和 Air 屏幕像素一一对应，文字最清楚。之后可以加其他缩放档位。
    - 刷新率 60Hz。
 2. **抓屏**：ScreenCaptureKit，`SCStream` 只抓虚拟显示器这一块。
-   - 输出尺寸等于虚拟屏的像素尺寸，`minimumFrameInterval` = 1/60，`showsCursor = true`（光标画进画面里），`queueDepth` 尽量小。
+   - 输出尺寸等于虚拟屏的像素尺寸，`minimumFrameInterval` = 1/60，仅在接收端支持叠加且能读取系统光标时关闭 `showsCursor`，`queueDepth` 尽量小。
    - 只处理状态为 `.complete` 的帧。画面静止时不发新帧，省带宽。
 3. **编码**：VideoToolbox `VTCompressionSession`，使用硬件编码。
    - 开启 RealTime，关闭帧重排（不用 B 帧），尽量使用低延迟码率控制（`EnableLowLatencyRateControl`，先确认当前系统上 H.264 / HEVC 是否支持）。
@@ -55,6 +55,7 @@
    - **画质实验项**：4:4:4 色度、更高码率等方案对彩色小字的改善，要实测再定。
 4. **传输**：Network.framework。
    - v1 用 TCP + `TCP_NODELAY`。线直连基本不丢包，TCP 足够，实现也最简单。
+   - 通过 hello 协商叠加能力。仅在完整视频帧已发送且没有待发送的视频帧时，才允许发送相对此帧的累计变化区域。接收端只叠加到匹配的底帧。
    - 每帧加长度前缀：帧号、抓取时间戳、是否关键帧、数据长度，后面跟编码数据。关键帧前带上参数集（SPS/PPS/VPS）。
    - 发现机制：Bonjour（`_airdisplay._tcp`），**优先走雷雳网桥接口**（通常是 `bridge0`，地址是 169.254.x.x）。默认不走 Wi‑Fi。
    - **M3 实现**：Network.framework 的 `NWPathMonitor` 看不到 bridge0，不能按网卡类型筛选。做法是：Receiver 用 `NWBrowser` 找服务，只选 `result.interfaces` 里有 bridge0 的结果，并把这块 `NWInterface` 设为连接的 `requiredInterface`；Sender 拒绝从 Wi‑Fi 进来的连接。
@@ -68,7 +69,7 @@
 
 1. 用 `NWBrowser` 找到 Sender，通过雷雳网桥连接。
 2. **解码和显示**：`VTDecompressionSession` 硬件解码出 `CVPixelBuffer`，再包成带 `kCMSampleAttachmentKey_DisplayImmediately` 的 sample buffer 交给 `AVSampleBufferDisplayLayer` 显示。（M2 调整：原计划直接把压缩数据喂给 layer，但那样测不到解码耗时；自己解码只多几十行，显示仍然走 layer，不用写 Metal。）解码和显示代码放在 `Shared/`，Sender 的本机回环测试和 Receiver 共用。
-3. 无边框全屏窗口，隐藏 Air 自己的光标（光标已经画在画面里），用 IOPMAssertion 防止休眠，按快捷键退出。
+3. 无边框全屏窗口，隐藏 Air 自己的光标，按画面宽高比叠加局部更新和远端光标，用 IOPMAssertion 防止休眠，按快捷键退出。
 4. 可以开关的统计浮层。
 5. **v1 不做输入转发**：用户用 Pro 的触控板和键盘就行，因为系统把虚拟屏当真显示器，光标会自然滑过去。
 

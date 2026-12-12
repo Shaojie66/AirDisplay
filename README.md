@@ -1,4 +1,4 @@
-<!-- README_SYNC: source=working-tree; updated=2026-10-27 -->
+<!-- README_SYNC: source=working-tree; updated=2026-12-12 -->
 
 简体中文 · [English](./README_EN.md)
 
@@ -122,11 +122,16 @@ flowchart LR
     V["Sender: CGVirtualDisplay"] --> C["ScreenCaptureKit"]
     C --> E["VideoToolbox encoder"]
     E --> T["TCP over Thunderbolt Bridge"]
+    C --> P["Small cumulative patch"] --> T
+    V --> M["Cursor image / position"] --> T
+    T --> O["Receiver overlay layers"]
     T --> D["Receiver: VideoToolbox decoder"]
     D --> L["AVSampleBufferDisplayLayer"]
     R["Receiver keyboard / trackpad"] -. "Input events over TCP" .-> I["Sender: CGEvent"]
     I -.-> V
 ```
+
+两端协商支持后，Sender 可单独发送光标形状和位置。光标移出虚拟屏时，Receiver 隐藏图层。启动时取不到系统光标则继续随视频抓取。自上次完整画面以来，变化区域的外接矩形不超过 32,768 像素时，Sender 可以只发送这块区域的 RGBA 像素。若 LZ4 无损压缩能缩小数据包，就发送压缩结果。Receiver 按底帧编号叠加。未协商成功、变化信息缺失、范围过大或需要关键帧时走完整视频路径。局部更新仍可能比压缩视频更占带宽。以上路径尚待双机实测，上方数据来自旧版。
 
 Bonjour 负责发现服务；Receiver 将连接绑定到 `bridge0`，避免同网段路由把流量带到 Wi-Fi。视频通过硬件编解码，积压时丢帧并请求关键帧，减少排队。输入事件沿同一连接返回 Sender，再由 `CGEvent` 注入。
 

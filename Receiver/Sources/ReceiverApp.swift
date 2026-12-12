@@ -6,6 +6,7 @@ import IOKit.pwr_mgt
 @main
 final class ReceiverAppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow!
+    private let overlays = OverlayDisplay(frame: .zero)
     private let videoView = VideoView(frame: .zero)
     private let overlay = NSTextField(labelWithString: "")
     private let message = NSTextField(labelWithString: "")
@@ -32,7 +33,12 @@ final class ReceiverAppDelegate: NSObject, NSApplicationDelegate {
         buildWindow()
         preventSleep()
 
-        client.onPixelBuffer = { [weak self] pb in self?.videoView.display(pb) }
+        client.onVideo = { [weak self] output in
+            self?.videoView.display(output.pixelBuffer)
+            self?.overlays.setBase(output.header)
+        }
+        client.onOverlay = { [weak self] h, bytes in self?.overlays.apply(h, bytes: bytes) }
+        client.onReset = { [weak self] in self?.overlays.setBase(nil) }
         client.onState = { [weak self] s in self?.render(state: s) }
         client.start()
         render(state: client.state)
@@ -99,6 +105,9 @@ final class ReceiverAppDelegate: NSObject, NSApplicationDelegate {
         videoView.frame = root.bounds
         videoView.autoresizingMask = [.width, .height]
         root.addSubview(videoView)
+        overlays.frame = root.bounds
+        overlays.autoresizingMask = [.width, .height]
+        root.addSubview(overlays)
 
         message.font = .systemFont(ofSize: 15, weight: .medium)
         message.textColor = .white

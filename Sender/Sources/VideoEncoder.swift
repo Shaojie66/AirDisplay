@@ -32,7 +32,8 @@ final class VideoEncoder {
     private(set) var lowLatency = false
     private var session: VTCompressionSession?
     private let settings: Settings
-    private var frameNumber: UInt64 = 0
+    private(set) var frameNumber: UInt64 = 0
+    var needsKeyframe: Bool { keyframeLock.withLock { keyframePending } }
     private let keyframeLock = NSLock()
     private var keyframePending = true
 

@@ -1,4 +1,4 @@
-<!-- README_SYNC: source=working-tree; updated=2026-10-27 -->
+<!-- README_SYNC: source=working-tree; updated=2026-12-12 -->
 
 [简体中文](./README.md) · English
 
@@ -122,11 +122,16 @@ flowchart LR
     V["Sender: CGVirtualDisplay"] --> C["ScreenCaptureKit"]
     C --> E["VideoToolbox encoder"]
     E --> T["TCP over Thunderbolt Bridge"]
+    C --> P["Small cumulative patch"] --> T
+    V --> M["Cursor image / position"] --> T
+    T --> O["Receiver overlay layers"]
     T --> D["Receiver: VideoToolbox decoder"]
     D --> L["AVSampleBufferDisplayLayer"]
     R["Receiver keyboard / trackpad"] -. "Input events over TCP" .-> I["Sender: CGEvent"]
     I -.-> V
 ```
+
+After negotiation, Sender can transmit cursor images and positions separately. Receiver hides the cursor when it leaves the virtual display. If the system cursor is unavailable at startup, capture includes it in the video. When the bounding rectangle of all changes since the last full picture covers at most 32,768 pixels, Sender can send just those RGBA pixels. Receiver matches the patch to its base frame number. Full video handles missing capabilities or damage metadata, larger changes, and keyframe requests. Sender applies lossless LZ4 compression when it reduces the patch size. Patches can still use more bandwidth than compressed video. These paths await two-machine testing. The measurements above predate this change.
 
 Bonjour discovers the service. Receiver binds its connection to `bridge0` so overlapping network routes do not send traffic through Wi-Fi. Video uses hardware encoding and decoding; when sending backs up, Sender drops frames and requests a keyframe to limit queueing. Input events travel back on the same connection and are injected by Sender using `CGEvent`.
 

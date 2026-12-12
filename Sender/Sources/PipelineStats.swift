@@ -33,6 +33,8 @@ final class PipelineStats {
         lock.lock(); captured += 1; arrSum += arrivalDelayMs; lock.unlock()
     }
 
+    func addOverlay(bytes n: Int) { lock.withLock { bytes += n } }
+
     func addEncoded(bytes n: Int, ms: Double, keyframe: Bool) {
         lock.lock()
         encoded += 1; bytes += n; encSum += ms; encMax = max(encMax, ms)

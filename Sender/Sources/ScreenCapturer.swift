@@ -5,6 +5,7 @@ import ScreenCaptureKit
 final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     struct Frame {
         let pixelBuffer: CVPixelBuffer
+        let changes: [CGRect]?
         let pts: CMTime
         /// 这一帧在屏幕上出现的时刻（CLOCK_UPTIME_RAW 纳秒）
         let captureNs: UInt64
@@ -27,7 +28,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// chroma444 = true 时抓 4:4:4（彩色小字更干净，码率更高）
     @MainActor
-    func start(displayID: CGDirectDisplayID, pixelWidth: Int, pixelHeight: Int, fps: Int, chroma444: Bool = false) async throws {
+    func start(displayID: CGDirectDisplayID, pixelWidth: Int, pixelHeight: Int, fps: Int, chroma444: Bool = false, separateCursor: Bool = false) async throws {
         generation &+= 1
         let ticket = generation
         stateLock.withLock { acceptsFrames = false }
@@ -36,14 +37,14 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             try await self.stopCurrentStream()
             guard self.generation == ticket else { throw CancellationError() }
             try await self.createStream(displayID: displayID, pixelWidth: pixelWidth, pixelHeight: pixelHeight,
-                                        fps: fps, chroma444: chroma444, ticket: ticket)
+                                        fps: fps, chroma444: chroma444, separateCursor: separateCursor, ticket: ticket)
         }
         try await work.value
     }
 
     @MainActor
     private func createStream(displayID: CGDirectDisplayID, pixelWidth: Int, pixelHeight: Int,
-                              fps: Int, chroma444: Bool, ticket: UInt64) async throws {
+                              fps: Int, chroma444: Bool, separateCursor: Bool, ticket: UInt64) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard generation == ticket else { throw CancellationError() }
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
@@ -58,7 +59,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange  // NV12，编码器直接吃
         cfg.colorSpaceName = CGColorSpace.sRGB
-        cfg.showsCursor = true
+        cfg.showsCursor = !separateCursor
         cfg.queueDepth = 3
         cfg.capturesAudio = false
 
@@ -108,7 +109,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let displayTime = (info[.displayTime] as? UInt64).map(Clock.machToNs) ?? Clock.nowNs()
         stateLock.withLock {
             guard self.stream === stream, acceptsFrames else { return }
-            onFrame?(Frame(pixelBuffer: pb, pts: sb.presentationTimeStamp, captureNs: displayTime))
+            onFrame?(Frame(pixelBuffer: pb, changes: info[.dirtyRects] as? [CGRect], pts: sb.presentationTimeStamp, captureNs: displayTime))
         }
     }
 
