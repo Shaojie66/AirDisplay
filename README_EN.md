@@ -101,6 +101,12 @@ Receiver uses a normal window while waiting to connect so system permission prom
 
 ## Measured performance
 
+### Default pixel transfer
+
+On December 12, 2026, an M4 Max MacBook Pro sent 2880×1864 NV12 frames to an M3 MacBook Air over Thunderbolt Bridge with iPad Sidecar and remote input enabled. In a 32-second color-change test after connection recovery, the Air averaged **57.8 fps** and **8.24 ms** from capture callback to display submission, excluding physical screen refresh. A separate run before recovery measured 44–48 fps. See the [three-display results and source checks](./docs/raw-pixel-device-test.md).
+
+### Earlier compressed video implementation
+
 These observations come from development records dated **2026-10-24**: M4 Max MacBook Pro → M3 MacBook Air over Thunderbolt Bridge, 2880×1864 video with default 4:2:0 chroma and a continuously updating clock. They describe that setup.
 
 | Metric | Recorded value | Measurement scope |
@@ -133,7 +139,7 @@ flowchart LR
     I -.-> V
 ```
 
-After negotiation, Sender can transmit cursor images and positions separately. Receiver hides the cursor when it leaves the virtual display. If the system cursor is unavailable at startup, capture includes it in the video. When the bounding rectangle of all changes since the last full picture covers at most 32,768 pixels, Sender can send just those RGBA pixels. Receiver matches the patch to its base frame number. Full frames handle missing capabilities or damage metadata, larger changes, and keyframe requests. Sender applies lossless LZ4 compression when it reduces the patch size. Patches can still use more bandwidth than compressed video. In the [two-machine test](./docs/overlay-device-test.md), small animated regions on a static background bypassed full-frame encoding. Encoding time for larger changes varied on both the old and new Sender builds. The measurements above predate this change.
+After negotiation, Sender can transmit cursor images and positions separately. Receiver hides the cursor when it leaves the virtual display. If the system cursor is unavailable at startup, capture includes it in the video. When the bounding rectangle of all changes since the last full picture covers at most 32,768 pixels, Sender can send just those RGBA pixels. Receiver matches the patch to its base frame number. Full frames handle missing capabilities or damage metadata, larger changes, and keyframe requests. Sender applies lossless LZ4 compression when it reduces the patch size. Patches can still use more bandwidth than compressed video. In the [two-machine test](./docs/overlay-device-test.md), small animated regions on a static background bypassed full-frame encoding. Encoding time for larger changes varied on both the old and new Sender builds.
 
 After negotiation on the Thunderbolt Bridge, both apps use direct NV12 transfer for full 2880×1864 frames in the default 4:2:0 mode. At 60 fps this requires about 3.87 Gbit/s. Receiver acknowledges each frame after submitting it for display. While waiting, Sender keeps only the latest pending frame. Submission timing excludes screen refresh. See the [pixel transfer tests](./docs/raw-pixel-device-test.md).
 
