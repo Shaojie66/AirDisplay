@@ -31,6 +31,7 @@ enum RecoveryTests {
         testVerificationEpochs()
         testRecoveryPresentation()
         await testCaptureTransitions()
+        await testFrameDrain()
         print("PASS: \(checks) recovery checks (no device operations)")
     }
 
@@ -501,6 +502,25 @@ enum RecoveryTests {
         let retry = queue.enqueue { events.append("retry cleanup") }
         do { try await retry.value } catch { expect(false, "cleanup retry should run") }
         expect(events.last == "retry cleanup", "failed system operation does not prevent cleanup retry")
+    }
+
+    static func testFrameDrain() async {
+        let capture = DispatchQueue(label: "test.capture")
+        let packing = DispatchQueue(label: "test.packing")
+        let server = DispatchQueue(label: "test.server")
+        let release = DispatchSemaphore(value: 0)
+        let completed = DispatchSemaphore(value: 0)
+        capture.async {
+            release.wait()
+            packing.async {
+                server.async { completed.signal() }
+            }
+        }
+        // 主线程必须可以继续执行，才有机会释放正在处理的旧抓屏回调。
+        Task { @MainActor in release.signal() }
+        await drainFrameWork(capture)
+        await drainFrameWork(packing, server)
+        expect(completed.wait(timeout: .now()) == .success, "drain capture, packing and final submission before removal")
     }
 
     static func testVerificationEpochs() {

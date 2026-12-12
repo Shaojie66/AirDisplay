@@ -18,7 +18,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     @MainActor var onFrame: ((Frame) -> Void)?
     private var streamHandler: ((Frame) -> Void)?
-    var onStopped: ((Error) -> Void)?
+    @MainActor var onStopped: ((Error) -> Void)?
+    private var stopHandler: ((Error) -> Void)?
 
     private var stream: SCStream?
     private let stateLock = NSLock()
@@ -67,7 +68,12 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         // 第一张 complete 帧可能早于 startCapture 返回，不能把静态桌面的首帧丢掉。
-        stateLock.withLock { stream = s; streamHandler = onFrame; acceptsFrames = true }
+        stateLock.withLock {
+            stream = s
+            streamHandler = onFrame
+            stopHandler = onStopped
+            acceptsFrames = true
+        }
         try await s.startCapture()
         guard generation == ticket else { throw CancellationError() }
         let live = stateLock.withLock { () -> Bool in
@@ -91,11 +97,22 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     @MainActor
     private func stopCurrentStream() async throws {
-        guard let s = stateLock.withLock({ stream }) else { return }
-        // 停止失败保留对象，下一次停止可重试；调用方不得移除仍可能被抓取的显示器。
-        try await s.stopCapture()
-        stateLock.withLock { if stream === s { stream = nil; streamHandler = nil } }
-        Log.info("停止抓屏")
+        if let s = stateLock.withLock({ stream }) {
+            // 停止失败保留对象，下一次停止可重试；调用方不得移除仍可能被抓取的显示器。
+            try await s.stopCapture()
+            stateLock.withLock { if stream === s { clearStream() } }
+            Log.info("停止抓屏")
+        }
+        // 即使异常停止已清空 stream，之前取得回调的帧仍可能正在渲染或编码。
+        await drainFrameWork(queue)
+    }
+
+    // 仅在 stateLock 内调用。
+    private func clearStream() {
+        stream = nil
+        streamHandler = nil
+        stopHandler = nil
+        acceptsFrames = false
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -114,13 +131,13 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let current = stateLock.withLock { () -> Bool in
-            guard self.stream === stream else { return false }
-            self.stream = nil; streamHandler = nil; acceptsFrames = false
-            return true
+        let handler = stateLock.withLock { () -> ((Error) -> Void)? in
+            guard self.stream === stream else { return nil }
+            defer { clearStream() }
+            return stopHandler
         }
-        guard current else { return }
+        guard let handler else { return }
         Log.info("抓屏意外停止：\(error.localizedDescription)")
-        onStopped?(error)
+        handler(error)
     }
 }

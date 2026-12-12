@@ -73,6 +73,15 @@ final class OperationGate: @unchecked Sendable {
     }
 }
 
+/// 先关闭生产入口，再按数据流顺序等待各串行队列。不能同步阻塞主线程或发送队列。
+func drainFrameWork(_ queues: DispatchQueue...) async {
+    for queue in queues {
+        await withCheckedContinuation { done in
+            queue.async { done.resume() }
+        }
+    }
+}
+
 /// 等待前一个系统操作真正返回；失败也保留顺序，下一操作可尝试清理。
 @MainActor
 final class CaptureTransitions {

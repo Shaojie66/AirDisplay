@@ -331,6 +331,7 @@ final class StreamServer: @unchecked Sendable {
                            }) { return }
                     }
                     patches?.reset()
+                    guard gate.isCurrent(ticket) else { return }
                     enc.encode(f.pixelBuffer, pts: f.pts, captureNs: now)
                 }
                 capturer.onStopped = { [weak self] _ in
@@ -376,10 +377,12 @@ final class StreamServer: @unchecked Sendable {
         raw = nil
         encoder = nil
         let capturer = self.capturer
-        let task = Task { @MainActor in
+        let task = Task { @MainActor [packingQueue, queue] in
             _ = await previous?.result
             _ = await startup?.result
             try await capturer.stop()
+            // raw 已清空，旧打包任务只会回投一次。等待回投结束再允许移除虚拟屏。
+            await drainFrameWork(packingQueue, queue)
         }
         stopTask = task
         Task {
@@ -425,7 +428,8 @@ final class StreamServer: @unchecked Sendable {
     // 仅在 server 队列预留一张画面。等待打包和等待确认共用同一个在途名额。
     private func sendRaw(_ capture: RawStream.Capture, stream: RawStream) {
         guard let header = stream.offer(capture) else { return }
-        packingQueue.async { [weak self] in
+        packingQueue.async { [weak self, gate, ticket = stream.ticket] in
+            guard gate.isCurrent(ticket) else { return }
             let packet = header.packet(capture.buffer)
             self?.queue.async { [weak self] in
                 self?.submitRaw(packet, header: header)
