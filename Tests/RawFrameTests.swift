@@ -49,15 +49,26 @@ struct RawFrameTests {
         precondition(flow.patchBase == nil)
         let first = flow.offer(.init(buffer: source, time: 1))!
         precondition(first.number == 0 && flow.patchBase == nil)
-        for t: UInt64 in 2...10 { precondition(flow.offer(.init(buffer: source, time: t)) == nil) }
+        precondition(flow.acknowledge(run: 20, number: 0) == nil, "Packing must not unlock input")
+        precondition(!flow.markSent(header))
+        for t: UInt64 in 2...9 { precondition(flow.offer(.init(buffer: source, time: t)) == nil) }
+        precondition(flow.markSent(first) && !flow.markSent(first))
+        precondition(flow.offer(.init(buffer: source, time: 10)) == nil)
         precondition(flow.acknowledge(run: 19, number: 0) == nil)
         precondition(flow.acknowledge(run: 20, number: 1) == nil)
         let (_, pending) = flow.acknowledge(run: 20, number: 0)!
-        precondition(pending?.time == 10 && flow.offer(pending!)?.number == 1)
+        precondition(pending?.time == 10)
+        let second = flow.offer(pending!)!
+        precondition(second.number == 1 && !flow.markSent(first))
+        precondition(flow.acknowledge(run: 20, number: 1) == nil && flow.markSent(second))
         precondition(flow.acknowledge(run: 20, number: 0) == nil && flow.patchBase == nil)
         precondition(flow.acknowledge(run: 20, number: 1) != nil && flow.patchBase == 1)
         flow.needsFull = true
         precondition(flow.patchBase == nil)
+        let third = flow.offer(.init(buffer: source, time: 11))!
+        flow.needsFull = true
+        precondition(flow.markSent(third) && flow.acknowledge(run: 20, number: 2) != nil)
+        precondition(flow.patchBase == nil, "Refresh requested during packing must survive ACK")
         print("PASS: NV12 stride, round trip, bounds, stale ACKs, latest capture and patch base")
     }
 }

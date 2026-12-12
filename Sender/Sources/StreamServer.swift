@@ -28,6 +28,7 @@ final class StreamServer: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "airdisplay.server", qos: .userInteractive)
+    private let packingQueue = DispatchQueue(label: "airdisplay.nv12", qos: .userInteractive)
     private var listener: NWListener?
     private var connection: NWConnection?
     private var reader: MessageReader?
@@ -199,7 +200,7 @@ final class StreamServer: @unchecked Sendable {
                 self.encoder?.requestKeyframe()
                 self.raw?.needsFull = true
             case .rawPresented:
-                self.acceptPresentation(m, on: c)
+                self.acceptPresentation(m)
             case .ping:
                 self.send(ControlMessage(kind: .pong, a: m.a, b: Clock.nowNs()).encoded(), on: c)
             case .pong:
@@ -313,9 +314,7 @@ final class StreamServer: @unchecked Sendable {
                     self.stats.addCaptured(arrivalDelayMs: 0)
                     self.stats.addDamage(f.changes)
                     if useRaw {
-                        self.queue.sync {
-                            self.captureRaw(f, now: now, patches: patches, run: run)
-                        }
+                        self.captureRaw(f, now: now, patches: patches, run: run)
                         return
                     }
                     guard let enc else { return }
@@ -400,26 +399,49 @@ final class StreamServer: @unchecked Sendable {
         return task
     }
 
+    // 仅在抓屏队列累计和渲染变化区域。渲染期间可能收到刷新请求或切换会话。
     private func captureRaw(_ frame: ScreenCapturer.Frame, now: UInt64, patches: PatchSource?, run: UInt64) {
-        guard let raw, raw.run == run, gate.isCurrent(raw.ticket), !suspended, let c = connection else { return }
-        if let base = raw.patchBase, inFlight < maxInFlight,
-           let packet = patches?.packet(frame.pixelBuffer, changes: frame.changes, base: base) {
-            guard gate.isCurrent(raw.ticket) else { return }
-            transmitOverlay(packet, on: c, run: run, isCursor: false)
-            return
-        }
+        dispatchPrecondition(condition: .onQueue(capturer.queue))
+        if let patches, let base = queue.sync(execute: { rawPatchBase(run) }),
+           let packet = patches.packet(frame.pixelBuffer, changes: frame.changes, base: base),
+           queue.sync(execute: {
+               guard rawPatchBase(run) == base, let c = connection else { return false }
+               transmitOverlay(packet, on: c, run: run, isCursor: false)
+               return true
+           }) { return }
         patches?.reset()
-        sendRaw(.init(buffer: frame.pixelBuffer, time: now), stream: raw, on: c)
+        queue.sync {
+            guard let raw, raw.run == run, gate.isCurrent(raw.ticket), !suspended, connection != nil else { return }
+            sendRaw(.init(buffer: frame.pixelBuffer, time: now), stream: raw)
+        }
     }
 
-    private func sendRaw(_ capture: RawStream.Capture, stream: RawStream, on c: NWConnection) {
+    private func rawPatchBase(_ run: UInt64) -> UInt64? {
+        guard let raw, raw.run == run, !suspended, gate.isCurrent(raw.ticket),
+              inFlight < maxInFlight else { return nil }
+        return raw.patchBase
+    }
+
+    // 仅在 server 队列预留一张画面。等待打包和等待确认共用同一个在途名额。
+    private func sendRaw(_ capture: RawStream.Capture, stream: RawStream) {
         guard let header = stream.offer(capture) else { return }
-        guard let packet = header.packet(capture.buffer) else {
+        packingQueue.async { [weak self] in
+            let packet = header.packet(capture.buffer)
+            self?.queue.async { [weak self] in
+                self?.submitRaw(packet, header: header)
+            }
+        }
+    }
+
+    private func submitRaw(_ packet: Data?, header: RawFrame) {
+        guard let raw, raw.run == header.run, !suspended, gate.isCurrent(raw.ticket),
+              let c = connection else { return }
+        guard let packet else {
             Log.info("NV12 抓屏缓冲区与协议不符，停止推流")
             cancelStream(c)
             return
         }
-        guard gate.isCurrent(stream.ticket) else { return }
+        guard raw.markSent(header) else { return }
         stats.addRaw(bytes: packet.count)
         c.send(content: packet, completion: .contentProcessed { [weak self] error in
             guard let self, error != nil, self.connection === c, self.generation == header.run else { return }
@@ -427,7 +449,7 @@ final class StreamServer: @unchecked Sendable {
         })
     }
 
-    private func acceptPresentation(_ message: ControlMessage, on c: NWConnection) {
+    private func acceptPresentation(_ message: ControlMessage) {
         guard let raw, !suspended, gate.isCurrent(raw.ticket),
               let (frame, pending) = raw.acknowledge(run: message.a, number: message.b) else { return }
         stats.addPresentation(ms: Double(Clock.nowNs() - frame.captureNs) / 1e6)
@@ -435,7 +457,7 @@ final class StreamServer: @unchecked Sendable {
             deliveredFrame = true
             if !starting { gate.streamReady(raw.ticket) }
         }
-        if let pending { sendRaw(pending, stream: raw, on: c) }
+        if let pending { sendRaw(pending, stream: raw) }
     }
 
     /// 编码器回调线程 → 切到 server 队列发送

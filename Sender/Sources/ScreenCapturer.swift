@@ -16,7 +16,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         var errorDescription: String? { "ScreenCaptureKit 找不到目标显示器" }
     }
 
-    var onFrame: ((Frame) -> Void)?
+    @MainActor var onFrame: ((Frame) -> Void)?
+    private var streamHandler: ((Frame) -> Void)?
     var onStopped: ((Error) -> Void)?
 
     private var stream: SCStream?
@@ -66,7 +67,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         // 第一张 complete 帧可能早于 startCapture 返回，不能把静态桌面的首帧丢掉。
-        stateLock.withLock { stream = s; acceptsFrames = true }
+        stateLock.withLock { stream = s; streamHandler = onFrame; acceptsFrames = true }
         try await s.startCapture()
         guard generation == ticket else { throw CancellationError() }
         let live = stateLock.withLock { () -> Bool in
@@ -93,7 +94,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let s = stateLock.withLock({ stream }) else { return }
         // 停止失败保留对象，下一次停止可重试；调用方不得移除仍可能被抓取的显示器。
         try await s.stopCapture()
-        stateLock.withLock { if stream === s { stream = nil } }
+        stateLock.withLock { if stream === s { stream = nil; streamHandler = nil } }
         Log.info("停止抓屏")
     }
 
@@ -107,16 +108,15 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         else { return }
 
         let displayTime = (info[.displayTime] as? UInt64).map(Clock.machToNs) ?? Clock.nowNs()
-        stateLock.withLock {
-            guard self.stream === stream, acceptsFrames else { return }
-            onFrame?(Frame(pixelBuffer: pb, changes: PatchSource.rectangles(info[.dirtyRects]), pts: sb.presentationTimeStamp, captureNs: displayTime))
-        }
+        // 只在锁内核对流并取得该流绑定的回调。转换像素时不阻塞停止抓屏。
+        let handler = stateLock.withLock { self.stream === stream && acceptsFrames ? streamHandler : nil }
+        handler?(Frame(pixelBuffer: pb, changes: PatchSource.rectangles(info[.dirtyRects]), pts: sb.presentationTimeStamp, captureNs: displayTime))
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         let current = stateLock.withLock { () -> Bool in
             guard self.stream === stream else { return false }
-            self.stream = nil; acceptsFrames = false
+            self.stream = nil; streamHandler = nil; acceptsFrames = false
             return true
         }
         guard current else { return }
