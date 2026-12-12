@@ -32,6 +32,7 @@ enum RecoveryTests {
         testRecoveryPresentation()
         await testCaptureTransitions()
         await testFrameDrain()
+        await testFailedCaptureStart()
         print("PASS: \(checks) recovery checks (no device operations)")
     }
 
@@ -502,6 +503,35 @@ enum RecoveryTests {
         let retry = queue.enqueue { events.append("retry cleanup") }
         do { try await retry.value } catch { expect(false, "cleanup retry should run") }
         expect(events.last == "retry cleanup", "failed system operation does not prevent cleanup retry")
+    }
+
+    static func testFailedCaptureStart() async {
+        enum Failure: Error { case refused }
+        let transitions = CaptureTransitions()
+        let capture = DispatchQueue(label: "test.failedCapture")
+        let release = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
+        var installed = false
+        let failed = transitions.enqueue {
+            installed = true
+            try await transitions.startCapture(on: capture, start: {
+                capture.async { release.wait(); finished.signal() }
+                throw Failure.refused
+            }, rollback: {
+                installed = false
+                release.signal()
+            })
+        }
+        let retry = transitions.enqueue {
+            expect(!installed, "a failed start must not leave an unstarted stream for stopCapture")
+            expect(finished.wait(timeout: .now()) == .success, "drain early callbacks before retry")
+            installed = true
+            try await transitions.startCapture(on: capture, start: {}, rollback: { installed = false })
+        }
+        do { try await failed.value; expect(false, "start failure must propagate") }
+        catch Failure.refused { expect(true, "original failure preserved") }
+        catch { expect(false, "unexpected start error") }
+        do { try await retry.value } catch { expect(false, "second start should succeed") }
+        expect(installed, "successful start stays installed for normal shutdown")
     }
 
     static func testFrameDrain() async {

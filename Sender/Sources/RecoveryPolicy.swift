@@ -86,6 +86,19 @@ func drainFrameWork(_ queues: DispatchQueue...) async {
 @MainActor
 final class CaptureTransitions {
     private var tail: Task<Void, Error>?
+
+    // 仅回滚系统启动本身的失败。已启动后代号失效的流仍须正常 stopCapture。
+    func startCapture(on queue: DispatchQueue, start: () async throws -> Void,
+                      rollback: () -> Void) async throws {
+        do {
+            try await start()
+        } catch {
+            rollback()
+            await drainFrameWork(queue)
+            throw error
+        }
+    }
+
     func enqueue(_ work: @escaping @MainActor () async throws -> Void) -> Task<Void, Error> {
         let previous = tail
         let task = Task { @MainActor in

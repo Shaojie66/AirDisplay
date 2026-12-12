@@ -74,7 +74,11 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             stopHandler = onStopped
             acceptsFrames = true
         }
-        try await s.startCapture()
+        try await transitions.startCapture(on: queue, start: {
+            try await s.startCapture()
+        }, rollback: {
+            stateLock.withLock { if stream === s { clearStream() } }
+        })
         guard generation == ticket else { throw CancellationError() }
         let live = stateLock.withLock { () -> Bool in
             guard stream === s else { return false }
