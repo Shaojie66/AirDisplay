@@ -33,6 +33,9 @@ final class StreamServer: @unchecked Sendable {
     private var reader: MessageReader?
     private let capturer = ScreenCapturer()
     private var encoder: VideoEncoder?
+    private var raw: RawStream?
+    private var active: Bool { encoder != nil || raw != nil }
+    private var peerRaw = false
     private let gate: OperationGate
     private var generation: UInt64 = 0
     private var starting = false
@@ -45,7 +48,7 @@ final class StreamServer: @unchecked Sendable {
     init(gate: OperationGate) { self.gate = gate }
 
     var deliveryID: UInt64? {
-        queue.sync { connection != nil && deliveredFrame && encoder != nil && !starting && !suspended ? generation : nil }
+        queue.sync { connection != nil && deliveredFrame && active && !starting && !suspended ? generation : nil }
     }
     var hasDeliveredFrame: Bool { deliveryID != nil }
     var hasPeer: Bool { queue.sync { connection != nil } }
@@ -53,7 +56,7 @@ final class StreamServer: @unchecked Sendable {
     /// 与消息读取串行，先丢弃已排队的旧输入，再核对确切流代号并启用输入。
     func confirmInput(operation: UInt64, frameID: UInt64) -> Bool {
         queue.sync {
-            let valid = generation == frameID && connection != nil && deliveredFrame && encoder != nil && !starting && !suspended
+            let valid = generation == frameID && connection != nil && deliveredFrame && active && !starting && !suspended
             return valid && gate.confirm(operation)
         }
     }
@@ -142,6 +145,7 @@ final class StreamServer: @unchecked Sendable {
                     self.stopStreaming(reason: "新接收端顶替")
                 }
                 self.connection = c
+                self.peerRaw = false
                 self.peerOverlays = false
                 self.peerSupports444 = false
                 self.streamingPeer = ("\(c.endpoint)", name)
@@ -187,11 +191,15 @@ final class StreamServer: @unchecked Sendable {
             switch m.kind {
             case .requestKeyframe:
                 self.encoder?.requestKeyframe()
+                self.raw?.needsFull = true
+            case .rawPresented:
+                self.acceptPresentation(m, on: c)
             case .ping:
                 self.send(ControlMessage(kind: .pong, a: m.a, b: Clock.nowNs()).encoded(), on: c)
             case .pong:
                 break
             case .hello:
+                self.peerRaw = m.a & ControlMessage.Capability.rawNV12 != 0
                 self.peerOverlays = m.a & ControlMessage.Capability.overlays != 0
                 self.peerSupports444 = m.a & ControlMessage.Capability.hevc444 != 0
                 Log.info("接收端能力：HEVC 4:4:4 \(self.peerSupports444 ? "支持" : "不支持")")
@@ -207,7 +215,7 @@ final class StreamServer: @unchecked Sendable {
 
     private func beginStreamingIfNeeded() {
         helloTimeout = nil
-        guard !suspended, gate.ticket != nil, connection != nil, encoder == nil, !starting,
+        guard !suspended, gate.ticket != nil, connection != nil, !active, !starting,
               let p = streamingPeer else { return }
         startStreaming(peer: p.peer, interface: p.interface)
     }
@@ -215,7 +223,7 @@ final class StreamServer: @unchecked Sendable {
     /// 设置变了（比如 4:4:4 开关），在推流中就重启编码
     func restartStreamingIfActive() {
         queue.async { [self] in
-            guard !suspended, gate.permitsOrdinaryRestart, connection != nil, encoder != nil else { return }
+            guard !suspended, gate.permitsOrdinaryRestart, connection != nil, active else { return }
             let stopped = stopStreaming(reason: "设置变更，重启编码")
             let epoch = generation
             Task {
@@ -254,6 +262,7 @@ final class StreamServer: @unchecked Sendable {
         generation &+= 1
         let run = generation, previousStop = stopTask
         let overlays = peerOverlays
+        let direct = peerRaw && interface == AirNet.bridgeInterfaceName
         lastSent = nil
         cursorBusy = false
         starting = true
@@ -267,12 +276,18 @@ final class StreamServer: @unchecked Sendable {
                 var es = VideoEncoder.Settings(width: Int32(w), height: Int32(h), fps: Int(config.refreshRate))
                 es.chroma444 = use444
                 if use444 { es.bitrate = 300_000_000 }
-                let enc = try VideoEncoder(es)
-                codecDescription = "\(enc.codec.name) \(use444 ? "4:4:4" : "4:2:0") \(es.bitrate / 1_000_000) Mbps"
-                enc.onEncoded = { [weak self] out in self?.sendFrame(out, generation: run, ticket: ticket) }
+                let useRaw = direct && !use444 && w == RawFrame.width && h == RawFrame.height
+                let enc = useRaw ? nil : try VideoEncoder(es)
+                if let enc {
+                    codecDescription = "\(enc.codec.name) \(use444 ? "4:4:4" : "4:2:0") \(es.bitrate / 1_000_000) Mbps"
+                    enc.onEncoded = { [weak self] out in self?.sendFrame(out, generation: run, ticket: ticket) }
+                } else {
+                    codecDescription = "NV12 4:2:0 直传"
+                }
                 let installed = queue.sync { () -> Bool in
                     guard generation == run, !suspended, gate.isCurrent(ticket) else { return false }
                     using444 = use444
+                    raw = useRaw ? RawStream(run: run, ticket: ticket) : nil
                     encoder = enc
                     deliveredFrame = false
                     inFlight = 0
@@ -282,13 +297,20 @@ final class StreamServer: @unchecked Sendable {
                 }
                 guard installed else { return }
                 let cursor = overlays && NSCursor.currentSystem != nil
-                Log.info("局部更新协商=\(overlays)，独立光标=\(cursor)")
+                Log.info("局部更新协商=\(overlays)，独立光标=\(cursor)，NV12 直传=\(useRaw)")
                 let patches = overlays ? PatchSource() : nil
                 capturer.onFrame = { [weak self, weak enc, gate] f in
-                    guard let self, let enc, gate.isCurrent(ticket) else { return }
+                    guard let self, gate.isCurrent(ticket) else { return }
+                    let now = Clock.nowNs()
                     self.stats.addCaptured(arrivalDelayMs: 0)
                     self.stats.addDamage(f.changes)
-                    let now = Clock.nowNs()
+                    if useRaw {
+                        self.queue.sync {
+                            self.captureRaw(f, now: now, patches: patches, run: run)
+                        }
+                        return
+                    }
+                    guard let enc else { return }
                     // 已提交的视频编码可能还在异步回调中。只有最后一次提交已经上网才可绕过编码。
                     if let patches, !enc.needsKeyframe, enc.frameNumber > 0 {
                         let base = enc.frameNumber - 1
@@ -328,7 +350,7 @@ final class StreamServer: @unchecked Sendable {
                     self.starting = false
                     Log.info("推流启动失败：\(error.localizedDescription)")
                     DispatchQueue.main.async {
-                        guard self.gate.isCurrent(ticket), self.queue.sync(execute: { self.encoder == nil && !self.starting }) else { return }
+                        guard self.gate.isCurrent(ticket), self.queue.sync(execute: { !self.active && !self.starting }) else { return }
                         self.onFailure?("推流启动失败")
                     }
                     self.connection?.cancel()
@@ -345,6 +367,7 @@ final class StreamServer: @unchecked Sendable {
         startupTask = nil; starting = false; deliveredFrame = false
         gate.disableInput { onInputPeerGone?() }
         Log.info("停止推流：\(reason)")
+        raw = nil
         encoder = nil
         let capturer = self.capturer
         let task = Task { @MainActor in
@@ -368,6 +391,45 @@ final class StreamServer: @unchecked Sendable {
             }
         }
         return task
+    }
+
+    private func captureRaw(_ frame: ScreenCapturer.Frame, now: UInt64, patches: PatchSource?, run: UInt64) {
+        guard let raw, raw.run == run, gate.isCurrent(raw.ticket), !suspended, let c = connection else { return }
+        if let base = raw.patchBase, inFlight < maxInFlight,
+           let packet = patches?.packet(frame.pixelBuffer, changes: frame.changes, base: base) {
+            guard gate.isCurrent(raw.ticket) else { return }
+            transmitOverlay(packet, on: c, run: run, isCursor: false)
+            return
+        }
+        patches?.reset()
+        sendRaw(.init(buffer: frame.pixelBuffer, time: now), stream: raw, on: c)
+    }
+
+    private func sendRaw(_ capture: RawStream.Capture, stream: RawStream, on c: NWConnection) {
+        guard let header = stream.offer(capture) else { return }
+        guard let packet = header.packet(capture.buffer) else {
+            Log.info("NV12 抓屏缓冲区与协议不符，停止推流")
+            c.cancel()
+            return
+        }
+        guard gate.isCurrent(stream.ticket) else { return }
+        stats.addRaw(bytes: packet.count)
+        c.send(content: packet, completion: .contentProcessed { [weak self] error in
+            guard let self, error != nil, self.connection === c, self.generation == header.run else { return }
+            self.gate.disableInput { self.onInputPeerGone?() }
+            c.cancel()
+        })
+    }
+
+    private func acceptPresentation(_ message: ControlMessage, on c: NWConnection) {
+        guard let raw, !suspended, gate.isCurrent(raw.ticket),
+              let (frame, pending) = raw.acknowledge(run: message.a, number: message.b) else { return }
+        stats.addPresentation(ms: Double(Clock.nowNs() - frame.captureNs) / 1e6)
+        if !deliveredFrame {
+            deliveredFrame = true
+            if !starting { gate.streamReady(raw.ticket) }
+        }
+        if let pending { sendRaw(pending, stream: raw, on: c) }
     }
 
     /// 编码器回调线程 → 切到 server 队列发送

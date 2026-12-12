@@ -7,8 +7,8 @@
 自制一个类似 Luna Display（Mac-to-Mac 模式）的软件方案：
 
 1. 在 **MacBook Pro** 上创建一块**虚拟显示器**，macOS 把它当成真的外接屏（窗口能拖过去、鼠标能滑过去）。
-2. 抓取这块虚拟屏的画面，用硬件编码器压缩，通过两台 Mac 之间的**雷雳网桥（Thunderbolt Bridge）**发送。
-3. **MacBook Air** 上的接收程序解码后全屏显示。
+2. 抓取这块虚拟屏的画面，默认协商直传 NV12 像素，4:4:4 和未协商时用硬件编码器压缩，通过两台 Mac 之间的**雷雳网桥（Thunderbolt Bridge）**发送。
+3. **MacBook Air** 上的接收程序全屏显示直传像素或解码后的视频。
 
 最终目标是三屏同时工作：**Pro 本机屏幕 + iPad（随航 Sidecar）+ Air（AirDisplay）**。
 
@@ -47,7 +47,8 @@
 2. **抓屏**：ScreenCaptureKit，`SCStream` 只抓虚拟显示器这一块。
    - 输出尺寸等于虚拟屏的像素尺寸，`minimumFrameInterval` = 1/60，仅在接收端支持叠加且能读取系统光标时关闭 `showsCursor`，`queueDepth` 尽量小。
    - 只处理状态为 `.complete` 的帧。画面静止时不发新帧，省带宽。
-3. **编码**：VideoToolbox `VTCompressionSession`，使用硬件编码。
+3. **完整画面**：两端在 bridge0 协商 NV12 后，默认 2880×1864 的 4:2:0 画面按有效行直传，禁止传行尾填充。Receiver 提交显示后按流代号与帧号确认。Sender 最多等待一张完整画面确认，并保留最新一张待发画面。收到首帧确认前不能放行输入。4:4:4、旧端和本机回环继续使用硬件编码。
+   - **编码**：VideoToolbox `VTCompressionSession`，使用硬件编码。
    - 开启 RealTime，关闭帧重排（不用 B 帧），尽量使用低延迟码率控制（`EnableLowLatencyRateControl`，先确认当前系统上 H.264 / HEVC 是否支持）。
    - **M2 实测结论**：M4 Max 上开低延迟码率控制编码 15 ms，关掉 10.9 ms，文字区域画质相同（PSNR 约 44 dB）。默认 HEVC、不开低延迟码率控制。`MaxFrameDelayCount`、`PrioritizeEncodingSpeedOverQuality` 这台机器的 HEVC 编码器都不支持。详见 `docs/M2-loopback.md`。
    - 雷雳网桥带宽充足，码率可以设得很高（先试 100–300 Mbps），优先保证文字清晰。
@@ -55,11 +56,11 @@
    - **画质实验项**：4:4:4 色度、更高码率等方案对彩色小字的改善，要实测再定。
 4. **传输**：Network.framework。
    - v1 用 TCP + `TCP_NODELAY`。线直连基本不丢包，TCP 足够，实现也最简单。
-   - 通过 hello 协商叠加能力。仅在完整视频帧已发送且没有待发送的视频帧时，才允许发送相对此帧的累计变化区域。接收端只叠加到匹配的底帧。
-   - 每帧加长度前缀：帧号、抓取时间戳、是否关键帧、数据长度，后面跟编码数据。关键帧前带上参数集（SPS/PPS/VPS）。
+   - 通过 hello 协商叠加能力。仅在底帧已发送（直传时还须收到确认）且没有待发送的完整画面时，才允许发送相对此帧的累计变化区域。接收端只叠加到匹配的底帧。
+   - 压缩视频每帧加长度前缀：帧号、抓取时间戳、是否关键帧、数据长度，后面跟编码数据。关键帧前带上参数集（SPS/PPS/VPS）。
    - 发现机制：Bonjour（`_airdisplay._tcp`），**优先走雷雳网桥接口**（通常是 `bridge0`，地址是 169.254.x.x）。默认不走 Wi‑Fi。
    - **M3 实现**：Network.framework 的 `NWPathMonitor` 看不到 bridge0，不能按网卡类型筛选。做法是：Receiver 用 `NWBrowser` 找服务，只选 `result.interfaces` 里有 bridge0 的结果，并把这块 `NWInterface` 设为连接的 `requiredInterface`；Sender 拒绝从 Wi‑Fi 进来的连接。
-   - 控制消息和帧头一样固定 32 字节（magic 区分），包括请求关键帧、ping/pong（估算两机时钟差，算端到端延迟）。
+   - 控制消息和帧头一样固定 32 字节（magic 区分），包括像素提交确认、请求关键帧、ping/pong（估算两机时钟差，算端到端延迟）。
    - 两个 App 都要 `NSBonjourServices` + `NSLocalNetworkUsageDescription`（macOS 15+ 本地网络权限），写在各自的 `Info.plist` 里。
 5. **菜单栏界面**：开始/停止、分辨率、码率，统计信息（fps、编码耗时、实际码率）。
 6. 客户端断开时移除虚拟显示器，让窗口回到主屏。也可以做成选项。
@@ -68,7 +69,7 @@
 ### 4.2 Receiver（Air 上，App）
 
 1. 用 `NWBrowser` 找到 Sender，通过雷雳网桥连接。
-2. **解码和显示**：`VTDecompressionSession` 硬件解码出 `CVPixelBuffer`，再包成带 `kCMSampleAttachmentKey_DisplayImmediately` 的 sample buffer 交给 `AVSampleBufferDisplayLayer` 显示。（M2 调整：原计划直接把压缩数据喂给 layer，但那样测不到解码耗时；自己解码只多几十行，显示仍然走 layer，不用写 Metal。）解码和显示代码放在 `Shared/`，Sender 的本机回环测试和 Receiver 共用。
+2. **解码和显示**：直传时写入接收端像素缓冲区，压缩视频使用 `VTDecompressionSession` 硬件解码出 `CVPixelBuffer`，再包成带 `kCMSampleAttachmentKey_DisplayImmediately` 的 sample buffer 交给 `AVSampleBufferDisplayLayer` 显示。（M2 调整：原计划直接把压缩数据喂给 layer，但那样测不到解码耗时；自己解码只多几十行，显示仍然走 layer，不用写 Metal。）解码和显示代码放在 `Shared/`，Sender 的本机回环测试和 Receiver 共用。
 3. 无边框全屏窗口，隐藏 Air 自己的光标，按画面宽高比叠加局部更新和远端光标，用 IOPMAssertion 防止休眠，按快捷键退出。
 4. 可以开关的统计浮层。
 5. **v1 不做输入转发**：用户用 Pro 的触控板和键盘就行，因为系统把虚拟屏当真显示器，光标会自然滑过去。

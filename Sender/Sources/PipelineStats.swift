@@ -8,6 +8,7 @@ final class PipelineStats {
         var encodedFPS: Double = 0
         var decodedFPS: Double = 0
         var mbps: Double = 0
+        var rawFPS = 0.0, ackMs = 0.0
         var keyframes = 0
         var patchFPS = 0.0, cursorFPS = 0.0, smallFPS = 0.0, missingFPS = 0.0
         var encodeAvgMs: Double = 0, encodeMaxMs: Double = 0
@@ -27,6 +28,7 @@ final class PipelineStats {
     private let lock = NSLock()
     private var windowStart = Clock.nowNs()
     private var captured = 0, encoded = 0, decoded = 0, bytes = 0, keyframes = 0
+    private var rawFrames = 0, acknowledgements = 0, ackSum = 0.0
     private var patches = 0, cursors = 0, small = 0, missing = 0
     private var arrSum = 0.0
     private var encSum = 0.0, encMax = 0.0, decSum = 0.0, decMax = 0.0, latSum = 0.0, latMax = 0.0
@@ -55,6 +57,9 @@ final class PipelineStats {
         }
     }
 
+    func addRaw(bytes n: Int) { lock.withLock { rawFrames += 1; bytes += n } }
+    func addPresentation(ms: Double) { lock.withLock { acknowledgements += 1; ackSum += ms } }
+
     func addEncoded(bytes n: Int, ms: Double, keyframe: Bool) {
         lock.lock()
         encoded += 1; bytes += n; encSum += ms; encMax = max(encMax, ms)
@@ -80,6 +85,9 @@ final class PipelineStats {
         s.encodedFPS = Double(encoded) / secs
         s.decodedFPS = Double(decoded) / secs
         s.mbps = Double(bytes) * 8 / secs / 1e6
+        s.rawFPS = Double(rawFrames) / secs
+        s.ackMs = acknowledgements > 0 ? ackSum / Double(acknowledgements) : 0
+        rawFrames = 0; acknowledgements = 0; ackSum = 0
         s.keyframes = keyframes
         s.patchFPS = Double(patches) / secs
         s.cursorFPS = Double(cursors) / secs

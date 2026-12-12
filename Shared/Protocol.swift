@@ -22,7 +22,13 @@ enum VideoCodec: UInt8 {
     var name: String { self == .h264 ? "H.264" : "HEVC" }
 }
 
-struct FrameHeader {
+protocol PictureHeader {
+    var frameNumber: UInt64 { get }
+    var width: UInt16 { get }
+    var height: UInt16 { get }
+}
+
+struct FrameHeader: PictureHeader {
     var isKeyframe: Bool
     var codec: VideoCodec
     var frameNumber: UInt64

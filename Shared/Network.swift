@@ -34,6 +34,7 @@ enum AirNet {
 ///   magic u32 "ADC1" | type u8 | pad 3 | a u64 | b u64 | pad 8
 struct ControlMessage {
     enum Capability {
+        static let rawNV12: UInt64 = 1 << 2
         static let overlays: UInt64 = 1 << 1
         static let hevc444: UInt64 = 1 << 0
     }
@@ -45,8 +46,10 @@ struct ControlMessage {
         case ping = 2
         /// 发送端 → 接收端：a = 原样带回的接收端时间，b = 发送端时间
         case pong = 3
-        /// 接收端 → 发送端，连上后第一条：a = 能力位（bit0 = 能硬件解 HEVC 4:4:4，bit1 = 支持叠加）
+        /// 接收端 → 发送端，连上后第一条：a = 能力位（bit0 = 能硬件解 HEVC 4:4:4，bit1 = 支持叠加，bit2 = ADR1）
         case hello = 4
+        /// Receiver 已向显示层提交，a = 流代号，b = 帧号
+        case rawPresented = 5
     }
 
     static let magic: UInt32 = 0x4144_4331  // "ADC1"
@@ -93,15 +96,18 @@ final class MessageReader {
     enum Message {
         case control(ControlMessage)
         case input(InputEvent)
+        case raw(RawFrame, Data)
         case overlay(OverlayHeader, Data)
         case frame(EncodedFrame, wireBytes: Int)
     }
 
     private let connection: NWConnection
+    private let acceptsRaw: Bool
     private let onMessage: (Message) -> Void
     private let onClose: (Error?) -> Void
 
-    init(connection: NWConnection, onMessage: @escaping (Message) -> Void, onClose: @escaping (Error?) -> Void) {
+    init(connection: NWConnection, acceptsRaw: Bool = false, onMessage: @escaping (Message) -> Void, onClose: @escaping (Error?) -> Void) {
+        self.acceptsRaw = acceptsRaw
         self.connection = connection
         self.onMessage = onMessage
         self.onClose = onClose
@@ -123,6 +129,9 @@ final class MessageReader {
             } else if InputEvent.isInput(data) {
                 if let ev = InputEvent(data) { self.onMessage(.input(ev)) }
                 self.readHeader()
+            } else if self.acceptsRaw, let raw = RawFrame.parse(data) {
+                self.readRaw(raw)
+                return
             } else if let overlay = OverlayHeader.parse(data) {
                 self.readOverlay(overlay)
             } else if let header = FrameHeader(data) {
@@ -132,6 +141,16 @@ final class MessageReader {
                                      userInfo: [NSLocalizedDescriptionKey: "收到无法识别的数据，断开"]))
             }
             if done { self.onClose(nil) }
+        }
+    }
+
+    private func readRaw(_ header: RawFrame) {
+        connection.receive(minimumIncompleteLength: RawFrame.size, maximumLength: RawFrame.size) {
+            [weak self] data, _, done, error in
+            guard let self else { return }
+            guard let data, data.count == RawFrame.size, error == nil else { self.onClose(error); return }
+            self.onMessage(.raw(header, data))
+            if done { self.onClose(nil) } else { self.readHeader() }
         }
     }
 

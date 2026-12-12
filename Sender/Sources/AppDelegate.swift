@@ -431,8 +431,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if case .streaming = server.state { streaming = true } else { streaming = false }
         guard loopback.isRunning || streaming else { return }
         let s = streaming ? server.stats.take() : loopback.stats.take()
-        lastStats = streaming ? String(format: "推流：抓屏 %.0f fps · 视频 %.0f fps · 局部 %.0f fps · 光标 %.0f 次/秒 · 编码 %.1f ms · %.1f Mbps · 关键帧 %d",
+        if streaming && (s.rawFPS > 0 || s.ackMs > 0) {
+            lastStats = String(format: "抓屏 %.0f fps · 直传 %.0f fps · 局部 %.0f fps · 光标 %.0f 次/秒\n抓屏→提交确认 %.1f ms · %.1f Mbps",
+                               s.capturedFPS, s.rawFPS, s.patchFPS, s.cursorFPS, s.ackMs, s.mbps)
+        } else {
+            lastStats = streaming ? String(format: "推流：抓屏 %.0f fps · 视频 %.0f fps · 局部 %.0f fps · 光标 %.0f 次/秒 · 编码 %.1f ms · %.1f Mbps · 关键帧 %d",
                                        s.capturedFPS, s.encodedFPS, s.patchFPS, s.cursorFPS, s.encodeAvgMs, s.mbps, s.keyframes) : s.summary
+        }
         refreshPanel()
         statsTicks += 1
         if statsTicks % 5 == 0 {

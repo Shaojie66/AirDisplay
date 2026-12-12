@@ -25,15 +25,16 @@ final class VideoView: NSView {
     }
 
     /// 立即显示这一帧（不按时间戳排队）
-    func display(_ pixelBuffer: CVPixelBuffer) {
+    @discardableResult
+    func display(_ pixelBuffer: CVPixelBuffer) -> Bool {
         var fd: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: nil, imageBuffer: pixelBuffer, formatDescriptionOut: &fd) == noErr, let fd else { return }
+            allocator: nil, imageBuffer: pixelBuffer, formatDescriptionOut: &fd) == noErr, let fd else { return false }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(
             allocator: nil, imageBuffer: pixelBuffer, formatDescription: fd,
-            sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample else { return }
+            sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample else { return false }
 
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
            CFArrayGetCount(attachments) > 0 {
@@ -46,5 +47,6 @@ final class VideoView: NSView {
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed { renderer.flush() }
         renderer.enqueue(sample)
+        return renderer.status != .failed
     }
 }

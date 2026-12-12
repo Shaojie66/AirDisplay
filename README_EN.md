@@ -63,8 +63,8 @@ Build products are written to `build/Build/Products/Release/`:
 
 | Application | Install on | Role |
 | --- | --- | --- |
-| `AirDisplaySender.app` | Applications on the main Mac | Create the virtual display, capture, encode, and send video |
-| `AirDisplayReceiver.app` | Applications on the second Mac | Receive, decode, display full screen, and forward input |
+| `AirDisplaySender.app` | Applications on the main Mac | Create the virtual display, capture and send pixels or compressed video |
+| `AirDisplayReceiver.app` | Applications on the second Mac | Receive frames, display full screen, and forward input |
 
 AirDrop is one way to transfer Receiver to the second Mac. Quit the old application before replacing it. Keep Sender at `/Applications/AirDisplaySender.app` so moving it does not interfere with login items and permissions.
 
@@ -90,7 +90,7 @@ Arrange AirDisplay in System Settings → Displays on the main Mac, then drag a 
 
 | Action | Control or behavior |
 | --- | --- |
-| View frame rate, bitrate, decoding time, and pipeline latency | Press `⌃⌥⌘S` in Receiver: Control + Option + Command + S |
+| View frame rate, bitrate, and pipeline latency | Press `⌃⌥⌘S` in Receiver: Control + Option + Command + S |
 | Quit Receiver | `⌃⌥⌘Q` |
 | Improve small colored code text | Enable 4:4:4 chroma in Sender's control panel; off by default, with a 4:2:0 fallback if Receiver lacks support |
 | Disable forwarded keyboard and trackpad input | Sender's control panel or Receiver's application menu; both switches are on by default |
@@ -120,6 +120,7 @@ Local loopback comparisons showed clearer small colored text with 4:4:4, at high
 ```mermaid
 flowchart LR
     V["Sender: CGVirtualDisplay"] --> C["ScreenCaptureKit"]
+    C --> N["NV12"] --> T
     C --> E["VideoToolbox encoder"]
     E --> T["TCP over Thunderbolt Bridge"]
     C --> P["Small cumulative patch"] --> T
@@ -127,15 +128,16 @@ flowchart LR
     T --> O["Receiver overlay layers"]
     T --> D["Receiver: VideoToolbox decoder"]
     D --> L["AVSampleBufferDisplayLayer"]
+    T --> B["NV12 pixel buffer"] --> L
     R["Receiver keyboard / trackpad"] -. "Input events over TCP" .-> I["Sender: CGEvent"]
     I -.-> V
 ```
 
-After negotiation, Sender can transmit cursor images and positions separately. Receiver hides the cursor when it leaves the virtual display. If the system cursor is unavailable at startup, capture includes it in the video. When the bounding rectangle of all changes since the last full picture covers at most 32,768 pixels, Sender can send just those RGBA pixels. Receiver matches the patch to its base frame number. Full video handles missing capabilities or damage metadata, larger changes, and keyframe requests. Sender applies lossless LZ4 compression when it reduces the patch size. Patches can still use more bandwidth than compressed video. In the [two-machine test](./docs/overlay-device-test.md), small animated regions on a static background bypassed full-frame encoding. Encoding time for larger changes varied on both the old and new Sender builds. The measurements above predate this change.
+After negotiation, Sender can transmit cursor images and positions separately. Receiver hides the cursor when it leaves the virtual display. If the system cursor is unavailable at startup, capture includes it in the video. When the bounding rectangle of all changes since the last full picture covers at most 32,768 pixels, Sender can send just those RGBA pixels. Receiver matches the patch to its base frame number. Full frames handle missing capabilities or damage metadata, larger changes, and keyframe requests. Sender applies lossless LZ4 compression when it reduces the patch size. Patches can still use more bandwidth than compressed video. In the [two-machine test](./docs/overlay-device-test.md), small animated regions on a static background bypassed full-frame encoding. Encoding time for larger changes varied on both the old and new Sender builds. The measurements above predate this change.
 
-A [raw pixel experiment](./docs/raw-pixel-device-test.md) tested 2880×1864 NV12 transfer over the Thunderbolt Bridge using separate programs. The apps do not yet use this path.
+After negotiation on the Thunderbolt Bridge, both apps use direct NV12 transfer for full 2880×1864 frames in the default 4:2:0 mode. At 60 fps this requires about 3.87 Gbit/s. Receiver acknowledges each frame after submitting it for display. While waiting, Sender keeps only the latest pending frame. Submission timing excludes screen refresh. See the [pixel transfer tests](./docs/raw-pixel-device-test.md).
 
-Bonjour discovers the service. Receiver binds its connection to `bridge0` so overlapping network routes do not send traffic through Wi-Fi. Video uses hardware encoding and decoding; when sending backs up, Sender drops frames and requests a keyframe to limit queueing. Input events travel back on the same connection and are injected by Sender using `CGEvent`.
+Bonjour discovers the service. Receiver binds its connection to `bridge0` so overlapping network routes do not send traffic through Wi-Fi. For 4:4:4 or connections without negotiated raw transfer, the apps use hardware video encoding and decoding. When video backs up, Sender drops frames and requests a keyframe to limit queueing. Input events travel back on the same connection and are injected by Sender using `CGEvent`.
 
 Source entry points: [Sender](./Sender/Sources/), [Receiver](./Receiver/Sources/), and [shared protocol and display code](./Shared/). See [M2](./docs/M2-loopback.md) for encoder tradeoffs and local loopback results.
 

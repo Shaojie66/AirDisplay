@@ -4,7 +4,7 @@ import AppKit
 final class OverlayDisplay: NSView {
     private let patch = CALayer()
     private let cursor = CALayer()
-    private var base: FrameHeader?
+    private var base: (any PictureHeader)?
     private var patchRect = CGRect.zero
     private var cursorRect = CGRect.zero
     private var pendingShape: (OverlayHeader, Data)?
@@ -23,7 +23,7 @@ final class OverlayDisplay: NSView {
     required init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func setBase(_ header: FrameHeader?) {
+    func setBase(_ header: (any PictureHeader)?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }

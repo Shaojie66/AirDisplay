@@ -63,8 +63,8 @@ xcodebuild -project AirDisplay.xcodeproj -scheme Receiver -configuration Release
 
 | App | 放在哪台 Mac | 用途 |
 | --- | --- | --- |
-| `AirDisplaySender.app` | 主力 Mac 的「应用程序」 | 创建虚拟屏、抓屏、编码和发送 |
-| `AirDisplayReceiver.app` | 副 Mac 的「应用程序」 | 接收画面、解码、全屏显示和转发键鼠 |
+| `AirDisplaySender.app` | 主力 Mac 的「应用程序」 | 创建虚拟屏、抓屏、发送像素或压缩视频 |
+| `AirDisplayReceiver.app` | 副 Mac 的「应用程序」 | 接收画面、全屏显示和转发键鼠 |
 
 Receiver 可通过隔空投送拷到副 Mac。更新 App 时先退出旧版，再覆盖；Sender 保持安装在 `/Applications/AirDisplaySender.app`，避免登录项和权限因位置变化受到影响。
 
@@ -90,7 +90,7 @@ Receiver 可通过隔空投送拷到副 Mac。更新 App 时先退出旧版，�
 
 | 操作 | 入口或行为 |
 | --- | --- |
-| 查看帧率、码率、解码与管线延迟 | Receiver 按 `⌃⌥⌘S`，即 Control + Option + Command + S |
+| 查看帧率、码率和管线延迟 | Receiver 按 `⌃⌥⌘S`，即 Control + Option + Command + S |
 | 退出 Receiver | `⌃⌥⌘Q` |
 | 改善彩色代码小字 | Sender 控制面板勾选「4:4:4 色度」；默认关闭，接收端不支持时回退 4:2:0 |
 | 关闭副机键鼠转发 | Sender 控制面板或 Receiver App 菜单；两端开关默认均开启 |
@@ -120,6 +120,7 @@ Receiver 等待连接时会保留普通窗口，便于看见系统权限提示�
 ```mermaid
 flowchart LR
     V["Sender: CGVirtualDisplay"] --> C["ScreenCaptureKit"]
+    C --> N["NV12"] --> T
     C --> E["VideoToolbox encoder"]
     E --> T["TCP over Thunderbolt Bridge"]
     C --> P["Small cumulative patch"] --> T
@@ -127,15 +128,16 @@ flowchart LR
     T --> O["Receiver overlay layers"]
     T --> D["Receiver: VideoToolbox decoder"]
     D --> L["AVSampleBufferDisplayLayer"]
+    T --> B["NV12 pixel buffer"] --> L
     R["Receiver keyboard / trackpad"] -. "Input events over TCP" .-> I["Sender: CGEvent"]
     I -.-> V
 ```
 
-两端协商支持后，Sender 可单独发送光标形状和位置。光标移出虚拟屏时，Receiver 隐藏图层。启动时取不到系统光标则继续随视频抓取。自上次完整画面以来，变化区域的外接矩形不超过 32,768 像素时，Sender 可以只发送这块区域的 RGBA 像素。若 LZ4 无损压缩能缩小数据包，就发送压缩结果。Receiver 按底帧编号叠加。未协商成功、变化信息缺失、范围过大或需要关键帧时走完整视频路径。局部更新仍可能比压缩视频更占带宽。[双机实测](./docs/overlay-device-test.md)中，静态背景上的小块动画绕过了整帧编码，大块动画的编码耗时在新旧版本中都出现波动。上方数据来自旧版。
+两端协商支持后，Sender 可单独发送光标形状和位置。光标移出虚拟屏时，Receiver 隐藏图层。启动时取不到系统光标则继续随视频抓取。自上次完整画面以来，变化区域的外接矩形不超过 32,768 像素时，Sender 可以只发送这块区域的 RGBA 像素。若 LZ4 无损压缩能缩小数据包，就发送压缩结果。Receiver 按底帧编号叠加。未协商成功、变化信息缺失、范围过大或需要关键帧时发送完整画面。局部更新仍可能比压缩视频更占带宽。[双机实测](./docs/overlay-device-test.md)中，静态背景上的小块动画绕过了整帧编码，大块动画的编码耗时在新旧版本中都出现波动。上方数据来自旧版。
 
-[像素直传试验](./docs/raw-pixel-device-test.md)使用独立程序验证了雷雳网桥上的 2880×1864 NV12 传输。正式应用尚未接入这条路径。
+两端通过雷雳网桥协商成功后，默认的 2880×1864、4:2:0 完整画面直接传输 NV12 像素。每秒 60 帧约需 3.87 Gbit/s。Receiver 提交显示后确认帧号，Sender 等待期间只保留最新一张待发画面。统计中的“提交显示”不包含屏幕刷新。详见[像素直传实测](./docs/raw-pixel-device-test.md)。
 
-Bonjour 负责发现服务；Receiver 将连接绑定到 `bridge0`，避免同网段路由把流量带到 Wi-Fi。视频通过硬件编解码，积压时丢帧并请求关键帧，减少排队。输入事件沿同一连接返回 Sender，再由 `CGEvent` 注入。
+Bonjour 负责发现服务；Receiver 将连接绑定到 `bridge0`，避免同网段路由把流量带到 Wi-Fi。4:4:4 和未协商直传的连接使用硬件视频编解码，积压时丢帧并请求关键帧，减少排队。输入事件沿同一连接返回 Sender，再由 `CGEvent` 注入。
 
 源码入口：[Sender](./Sender/Sources/)、[Receiver](./Receiver/Sources/)、[共享协议与显示模块](./Shared/)。编码器取舍与本机回环数据见 [M2 报告](./docs/M2-loopback.md)。
 

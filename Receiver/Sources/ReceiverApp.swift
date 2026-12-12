@@ -33,9 +33,10 @@ final class ReceiverAppDelegate: NSObject, NSApplicationDelegate {
         buildWindow()
         preventSleep()
 
-        client.onVideo = { [weak self] output in
-            self?.videoView.display(output.pixelBuffer)
-            self?.overlays.setBase(output.header)
+        client.onVideo = { [weak self] buffer, header in
+            guard let self, self.videoView.display(buffer) else { return false }
+            self.overlays.setBase(header)
+            return true
         }
         client.onOverlay = { [weak self] h, bytes in self?.overlays.apply(h, bytes: bytes) }
         client.onReset = { [weak self] in self?.overlays.setBase(nil) }

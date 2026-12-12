@@ -11,17 +11,23 @@ final class StreamClient {
     }
 
     struct Stats {
+        var raw = false
         var fps = 0.0, mbps = 0.0, decodeMs = 0.0, latencyMs: Double?, latencyMaxMs: Double?, rttMs: Double?
         var summary: String {
-            var s = String(format: "%.0f fps · %.1f Mbps · 解码 %.1f ms", fps, mbps, decodeMs)
-            if let l = latencyMs, let m = latencyMaxMs { s += String(format: " · 抓屏→解码完 %.1f ms (最大 %.1f)", l, m) }
+            var s = String(format: "%.0f fps · %.1f Mbps", fps, mbps)
+            s += raw ? " · NV12 直传" : String(format: " · 解码 %.1f ms", decodeMs)
+            let end = raw ? "提交显示" : "解码完"
+            if let l = latencyMs, let m = latencyMaxMs { s += String(format: " · 抓屏→\(end) %.1f ms (最大 %.1f)", l, m) }
             if let r = rttMs { s += String(format: " · RTT %.2f ms", r) }
             return s
         }
     }
 
     var onState: ((State) -> Void)?
-    var onVideo: ((VideoDecoder.Output) -> Void)?
+    var onVideo: ((CVPixelBuffer, any PictureHeader) -> Bool)?
+    private let rawPool = RawFramePool()
+    private var rawFrames = 0
+    private var rawStream = false
     var onOverlay: ((OverlayHeader, Data) -> Void)?
     var onReset: (() -> Void)?
     private var baseNumber: UInt64?
@@ -110,17 +116,18 @@ final class StreamClient {
         let c = NWConnection(to: endpoint, using: AirNet.tcpParameters(requiredInterface: iface))
         connection = c
         c.stateUpdateHandler = { [weak self, weak c] s in
-            guard let self, let c else { return }
+            guard let self, let c, c === self.connection else { return }
             switch s {
             case .ready:
                 let name = AirNet.interface(of: c)?.name ?? ifName
                 Log.info("已连接，网卡 \(name)")
                 self.state = .connected(name)
                 self.resetStats()
-                self.startReading(c)
+                let raw = name == AirNet.bridgeInterfaceName
+                self.startReading(c, raw: raw)
                 // 先报能力，发送端据此决定用不用 4:4:4
                 Log.info("本机硬件解码 HEVC 4:4:4：\(caps != 0 ? "支持" : "不支持")")
-                c.send(content: ControlMessage(kind: .hello, a: caps | ControlMessage.Capability.overlays).encoded(), completion: .contentProcessed { _ in })
+                c.send(content: ControlMessage(kind: .hello, a: caps | ControlMessage.Capability.overlays | (raw ? ControlMessage.Capability.rawNV12 : 0)).encoded(), completion: .contentProcessed { _ in })
                 self.startPing(c)
                 self.requestKeyframe()
             case .failed(let e):
@@ -158,6 +165,7 @@ final class StreamClient {
         pingTimer?.cancel()
         pingTimer = nil
         decoder.invalidate()
+        rawStream = false
         baseNumber = nil
         DispatchQueue.main.async { self.onReset?() }
         syncSamples.removeAll()
@@ -169,11 +177,14 @@ final class StreamClient {
         }
     }
 
-    private func startReading(_ c: NWConnection) {
-        let r = MessageReader(connection: c, onMessage: { [weak self] msg in
+    private func startReading(_ c: NWConnection, raw: Bool) {
+        let r = MessageReader(connection: c, acceptsRaw: raw, onMessage: { [weak self] msg in
             guard let self, self.connection === c else { return }
             switch msg {
+            case .raw(let h, let data):
+                self.receiveRaw(h, bytes: data, connection: c)
             case .frame(let f, let n):
+                if self.rawStream { self.rawStream = false; self.resetStats() }
                 // 同一连接重启推流也会从 0 开始。在解码前隔离旧流，即使首帧解码失败。
                 if f.header.frameNumber == 0 { DispatchQueue.main.async { self.onReset?() } }
                 self.frames += 1
@@ -239,21 +250,52 @@ final class StreamClient {
 
     // MARK: - 解码输出
 
+    private func receiveRaw(_ header: RawFrame, bytes: Data, connection c: NWConnection) {
+        guard let buffer = rawPool.unpack(bytes) else { disconnected(c); return }
+        if !rawStream {
+            decoder.invalidate()
+            rawStream = true
+            resetStats()
+        }
+        baseNumber = header.number
+        videoAspect = CGFloat(header.width) / CGFloat(header.height)
+        self.bytes += WireFormat.headerSize + bytes.count
+        DispatchQueue.main.async {
+            if header.number == 0 { self.onReset?() }
+            let submitted = self.onVideo?(buffer, header) == true
+            let now = Clock.nowNs()
+            self.queue.async {
+                guard self.connection === c else { return }
+                guard submitted else { self.disconnected(c); return }
+                self.rawFrames += 1
+                self.recordLatency(capture: header.captureNs, end: now)
+                let ack = ControlMessage(kind: .rawPresented, a: header.run, b: header.number)
+                c.send(content: ack.encoded(), completion: .contentProcessed { error in
+                    if error != nil { c.cancel() }
+                })
+            }
+        }
+    }
+
     private func handleDecoded(_ out: VideoDecoder.Output) {
         if out.header.height > 0 { videoAspect = CGFloat(out.header.width) / CGFloat(out.header.height) }
         baseNumber = out.header.frameNumber
-        DispatchQueue.main.async { self.onVideo?(out) }
+        DispatchQueue.main.async { _ = self.onVideo?(out.pixelBuffer, out.header) }
         decSum += out.decodeMs
+        recordLatency(capture: out.header.captureTimeNs, end: Clock.nowNs())
+    }
+
+    private func recordLatency(capture: UInt64, end: UInt64) {
         if let off = clockOffset {
-            let senderNow = Int64(bitPattern: Clock.nowNs()) + off
-            let lat = Double(senderNow - Int64(bitPattern: out.header.captureTimeNs)) / 1e6
+            let senderNow = Int64(bitPattern: end) + off
+            let lat = Double(senderNow - Int64(bitPattern: capture)) / 1e6
             latSum += lat; latMax = max(latMax, lat); latCount += 1
         }
     }
 
     private func resetStats() {
         windowStart = Clock.nowNs()
-        frames = 0; patchCount = 0; bytes = 0; decSum = 0; latSum = 0; latMax = 0; latCount = 0
+        rawFrames = 0; frames = 0; patchCount = 0; bytes = 0; decSum = 0; latSum = 0; latMax = 0; latCount = 0
     }
 
     /// 取出这段时间的统计并清零（在主线程调用）
@@ -261,7 +303,8 @@ final class StreamClient {
         queue.sync {
             let secs = max(Double(Clock.nowNs() - windowStart) / 1e9, 0.001)
             var s = Stats()
-            s.fps = Double(frames + patchCount) / secs
+            s.raw = rawStream
+            s.fps = Double(frames + rawFrames + patchCount) / secs
             s.mbps = Double(bytes) * 8 / secs / 1e6
             s.decodeMs = frames > 0 ? decSum / Double(frames) : 0
             if latCount > 0 { s.latencyMs = latSum / Double(latCount); s.latencyMaxMs = latMax }
