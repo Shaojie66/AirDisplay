@@ -8,6 +8,18 @@ final class PatchSource {
     private let space = CGColorSpace(name: CGColorSpace.sRGB)!
     private var damage = DamageRegion()
 
+    // 整组转换失败时必须发完整画面，不能漏掉部分变化。
+    static func rectangles(_ value: Any?) -> [CGRect]? {
+        if let rects = value as? [CGRect] { return rects }
+        guard let dictionaries = value as? [NSDictionary] else { return nil }
+        var rects = [CGRect]()
+        for dictionary in dictionaries {
+            guard let rect = CGRect(dictionaryRepresentation: dictionary) else { return nil }
+            rects.append(rect)
+        }
+        return rects
+    }
+
     func reset() { damage = DamageRegion() }
 
     func packet(_ buffer: CVPixelBuffer, changes: [CGRect]?, base: UInt64) -> Data? {

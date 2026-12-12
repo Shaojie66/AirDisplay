@@ -109,7 +109,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let displayTime = (info[.displayTime] as? UInt64).map(Clock.machToNs) ?? Clock.nowNs()
         stateLock.withLock {
             guard self.stream === stream, acceptsFrames else { return }
-            onFrame?(Frame(pixelBuffer: pb, changes: info[.dirtyRects] as? [CGRect], pts: sb.presentationTimeStamp, captureNs: displayTime))
+            onFrame?(Frame(pixelBuffer: pb, changes: PatchSource.rectangles(info[.dirtyRects]), pts: sb.presentationTimeStamp, captureNs: displayTime))
         }
     }
 

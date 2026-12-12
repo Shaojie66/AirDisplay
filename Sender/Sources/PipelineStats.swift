@@ -9,6 +9,7 @@ final class PipelineStats {
         var decodedFPS: Double = 0
         var mbps: Double = 0
         var keyframes = 0
+        var patchFPS = 0.0, cursorFPS = 0.0, smallFPS = 0.0, missingFPS = 0.0
         var encodeAvgMs: Double = 0, encodeMaxMs: Double = 0
         var decodeAvgMs: Double = 0, decodeMaxMs: Double = 0
         /// 抓屏时刻 → 解码完交给显示层（不含合成和屏幕刷新）
@@ -26,6 +27,7 @@ final class PipelineStats {
     private let lock = NSLock()
     private var windowStart = Clock.nowNs()
     private var captured = 0, encoded = 0, decoded = 0, bytes = 0, keyframes = 0
+    private var patches = 0, cursors = 0, small = 0, missing = 0
     private var arrSum = 0.0
     private var encSum = 0.0, encMax = 0.0, decSum = 0.0, decMax = 0.0, latSum = 0.0, latMax = 0.0
 
@@ -33,7 +35,25 @@ final class PipelineStats {
         lock.lock(); captured += 1; arrSum += arrivalDelayMs; lock.unlock()
     }
 
-    func addOverlay(bytes n: Int) { lock.withLock { bytes += n } }
+    func addDamage(_ changes: [CGRect]?) {
+        guard let changes, !changes.isEmpty else {
+            lock.withLock { missing += 1 }
+            return
+        }
+        var rect = CGRect.null
+        for change in changes {
+            rect = rect.union(change.integral)
+            if rect.width * rect.height > CGFloat(OverlayHeader.maxPixels) { return }
+        }
+        lock.withLock { small += 1 }
+    }
+
+    func addOverlay(bytes n: Int, isCursor: Bool) {
+        lock.withLock {
+            bytes += n
+            if isCursor { cursors += 1 } else { patches += 1 }
+        }
+    }
 
     func addEncoded(bytes n: Int, ms: Double, keyframe: Bool) {
         lock.lock()
@@ -61,6 +81,11 @@ final class PipelineStats {
         s.decodedFPS = Double(decoded) / secs
         s.mbps = Double(bytes) * 8 / secs / 1e6
         s.keyframes = keyframes
+        s.patchFPS = Double(patches) / secs
+        s.cursorFPS = Double(cursors) / secs
+        s.smallFPS = Double(small) / secs
+        s.missingFPS = Double(missing) / secs
+        patches = 0; cursors = 0; small = 0; missing = 0
         s.encodeAvgMs = encoded > 0 ? encSum / Double(encoded) : 0
         s.encodeMaxMs = encMax
         s.decodeAvgMs = decoded > 0 ? decSum / Double(decoded) : 0

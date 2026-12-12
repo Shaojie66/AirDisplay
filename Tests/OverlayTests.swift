@@ -7,6 +7,9 @@ struct OverlayTests {
         let canvas = CGRect(x: 0, y: 0, width: 2880, height: 1864)
         var region = DamageRegion()
         let small = CGRect(x: 11, y: 13, width: 200, height: 100)
+        precondition(PatchSource.rectangles([NSValue(rect: small)]) == [small])
+        precondition(PatchSource.rectangles([small.dictionaryRepresentation]) == [small])
+        precondition(PatchSource.rectangles([small.dictionaryRepresentation as NSDictionary, NSDictionary()]) == nil)
         precondition(region.include([small], in: canvas) == small)
         precondition(region.include([small.offsetBy(dx: 1, dy: 0)], in: canvas)?.width == 201)
         for bad in [nil, [], [canvas], [small.offsetBy(dx: -20, dy: 0)]] as [[CGRect]?] {

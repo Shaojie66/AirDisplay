@@ -431,11 +431,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if case .streaming = server.state { streaming = true } else { streaming = false }
         guard loopback.isRunning || streaming else { return }
         let s = streaming ? server.stats.take() : loopback.stats.take()
-        lastStats = streaming ? String(format: "推流：抓屏 %.0f fps · 发送 %.0f fps · 编码 %.1f ms · %.1f Mbps · 关键帧 %d",
-                                       s.capturedFPS, s.encodedFPS, s.encodeAvgMs, s.mbps, s.keyframes) : s.summary
+        lastStats = streaming ? String(format: "推流：抓屏 %.0f fps · 视频 %.0f fps · 局部 %.0f fps · 光标 %.0f 次/秒 · 编码 %.1f ms · %.1f Mbps · 关键帧 %d",
+                                       s.capturedFPS, s.encodedFPS, s.patchFPS, s.cursorFPS, s.encodeAvgMs, s.mbps, s.keyframes) : s.summary
         refreshPanel()
         statsTicks += 1
-        if statsTicks % 5 == 0 { Log.info("统计：" + (lastStats ?? "").replacingOccurrences(of: "\n", with: " | ")) }
+        if statsTicks % 5 == 0 {
+            let damage = streaming ? String(format: " · 小区域 %.0f fps · 无区域信息 %.0f fps", s.smallFPS, s.missingFPS) : ""
+            Log.info("统计：" + (lastStats ?? "").replacingOccurrences(of: "\n", with: " | ") + damage)
+        }
     }
 
     private func logDisplays() {

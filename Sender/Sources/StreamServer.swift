@@ -282,10 +282,12 @@ final class StreamServer: @unchecked Sendable {
                 }
                 guard installed else { return }
                 let cursor = overlays && NSCursor.currentSystem != nil
+                Log.info("局部更新协商=\(overlays)，独立光标=\(cursor)")
                 let patches = overlays ? PatchSource() : nil
                 capturer.onFrame = { [weak self, weak enc, gate] f in
                     guard let self, let enc, gate.isCurrent(ticket) else { return }
                     self.stats.addCaptured(arrivalDelayMs: 0)
+                    self.stats.addDamage(f.changes)
                     let now = Clock.nowNs()
                     // 已提交的视频编码可能还在异步回调中。只有最后一次提交已经上网才可绕过编码。
                     if let patches, !enc.needsKeyframe, enc.frameNumber > 0 {
@@ -446,7 +448,7 @@ final class StreamServer: @unchecked Sendable {
 
     private func transmitOverlay(_ packet: Data, on c: NWConnection, run: UInt64, isCursor: Bool) {
         if isCursor { cursorBusy = true } else { inFlight += 1 }
-        stats.addOverlay(bytes: packet.count)
+        stats.addOverlay(bytes: packet.count, isCursor: isCursor)
         c.send(content: packet, completion: .contentProcessed { [weak self] error in
             guard let self, self.generation == run, self.connection === c else { return }
             if isCursor { self.cursorBusy = false } else { self.inFlight -= 1 }
