@@ -174,6 +174,8 @@ final class StreamClient {
             guard let self, self.connection === c else { return }
             switch msg {
             case .frame(let f, let n):
+                // 同一连接重启推流也会从 0 开始。在解码前隔离旧流，即使首帧解码失败。
+                if f.header.frameNumber == 0 { DispatchQueue.main.async { self.onReset?() } }
                 self.frames += 1
                 self.bytes += n
                 self.baseNumber = nil

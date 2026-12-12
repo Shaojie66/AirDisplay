@@ -51,6 +51,19 @@ struct OverlayTests {
         view.setBase(nil)
         view.apply(header(.cursor, 10, 10), bytes: bytes.prefix(400))
         precondition(layers.allSatisfy { $0.contents == nil })
+        view.apply(move, bytes: Data())
+        view.setBase(base)
+        precondition(layers[1].contents != nil && layers[1].frame.origin == CGPoint(x: 100, y: 777),
+                     "Replay the pending cursor shape and position after a failed first decode")
+        for reset in [false, true] {
+            view.setBase(nil)
+            view.apply(header(.cursor, 10, 10), bytes: bytes.prefix(400))
+            if reset { view.setBase(nil) } else { view.apply(header(.hide, 0, 0), bytes: Data()) }
+            view.setBase(base)
+            precondition(layers[1].contents == nil, "Do not replay a hidden or disconnected cursor")
+        }
+        let large = CursorSource.fittedSize(CGSize(width: 300, height: 600))
+        precondition(large.width > 0 && large.width * 2 == large.height && large.width * large.height <= 32768)
         for format in [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange] {
             var pixelBuffer: CVPixelBuffer?
             precondition(CVPixelBufferCreate(nil, 2880, 1864, format,

@@ -7,6 +7,8 @@ final class OverlayDisplay: NSView {
     private var base: FrameHeader?
     private var patchRect = CGRect.zero
     private var cursorRect = CGRect.zero
+    private var pendingShape: (OverlayHeader, Data)?
+    private var pendingMove: OverlayHeader?
     private var hotspot = CGPoint.zero
 
     override init(frame: NSRect) {
@@ -31,10 +33,26 @@ final class OverlayDisplay: NSView {
         base = header
         patch.contents = nil
         layoutImages()
+        // 首帧解码失败时，Sender 可能只再发送位置。保留同一条流的最新形状和位置。
+        if let header, header.frameNumber != 0, let (shape, bytes) = pendingShape {
+            apply(shape, bytes: bytes)
+            if let pendingMove { apply(pendingMove, bytes: Data()) }
+        }
+        pendingShape = nil
+        pendingMove = nil
     }
 
     func apply(_ h: OverlayHeader, bytes: Data) {
-        guard let base, h.canvasWidth == base.width, h.canvasHeight == base.height else { return }
+        guard let base else {
+            switch h.kind {
+            case .cursor: pendingShape = (h, bytes); pendingMove = nil
+            case .move: pendingMove = h
+            case .hide: pendingShape = nil; pendingMove = nil
+            case .patch: break
+            }
+            return
+        }
+        guard h.canvasWidth == base.width, h.canvasHeight == base.height else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
