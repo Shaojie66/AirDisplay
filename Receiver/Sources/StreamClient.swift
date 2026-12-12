@@ -25,9 +25,9 @@ final class StreamClient {
 
     var onState: ((State) -> Void)?
     var onVideo: ((CVPixelBuffer, any PictureHeader) -> Bool)?
-    private let rawPool = RawFramePool()
+    private var rawPool: RawFramePool?
     private var rawFrames = 0
-    private var rawStream = false
+    private var rawStream: Bool { rawPool != nil }
     var onOverlay: ((OverlayHeader, Data) -> Void)?
     var onReset: (() -> Void)?
     private var baseNumber: UInt64?
@@ -165,7 +165,7 @@ final class StreamClient {
         pingTimer?.cancel()
         pingTimer = nil
         decoder.invalidate()
-        rawStream = false
+        rawPool = nil
         baseNumber = nil
         DispatchQueue.main.async { self.onReset?() }
         syncSamples.removeAll()
@@ -184,7 +184,7 @@ final class StreamClient {
             case .raw(let h, let data):
                 self.receiveRaw(h, bytes: data, connection: c)
             case .frame(let f, let n):
-                if self.rawStream { self.rawStream = false; self.resetStats() }
+                if self.rawStream { self.rawPool = nil; self.resetStats() }
                 // 同一连接重启推流也会从 0 开始。在解码前隔离旧流，即使首帧解码失败。
                 if f.header.frameNumber == 0 { DispatchQueue.main.async { self.onReset?() } }
                 self.frames += 1
@@ -251,10 +251,11 @@ final class StreamClient {
     // MARK: - 解码输出
 
     private func receiveRaw(_ header: RawFrame, bytes: Data, connection c: NWConnection) {
-        guard let buffer = rawPool.unpack(bytes) else { disconnected(c); return }
+        let pool = rawPool ?? RawFramePool()
+        guard let buffer = pool.unpack(bytes) else { disconnected(c); return }
         if !rawStream {
             decoder.invalidate()
-            rawStream = true
+            rawPool = pool
             resetStats()
         }
         baseNumber = header.number

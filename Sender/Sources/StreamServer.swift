@@ -169,6 +169,12 @@ final class StreamServer: @unchecked Sendable {
         c.start(queue: queue)
     }
 
+    // 先同步撤销当前会话和输入权限，避免排队的输入或首帧确认抢在 cancelled 回调前生效。
+    private func cancelStream(_ c: NWConnection) {
+        connectionEnded(c)
+        c.cancel()
+    }
+
     private func connectionEnded(_ c: NWConnection) {
         guard c === connection else { return }
         helloTimeout?.cancel()
@@ -206,7 +212,9 @@ final class StreamServer: @unchecked Sendable {
                 self.helloTimeout?.cancel()
                 self.beginStreamingIfNeeded()
             }
-        }, onClose: { [weak c] _ in c?.cancel() })
+        }, onClose: { [weak self, weak c] _ in
+            if let c { self?.cancelStream(c) }
+        })
         self.reader = reader   // 必须持有，否则读取回调里的 weak self 立刻变 nil
         reader.start()
     }
@@ -330,8 +338,7 @@ final class StreamServer: @unchecked Sendable {
                     guard let self else { return }
                     self.queue.async {
                         guard self.generation == run else { return }
-                        self.gate.disableInput { self.onInputPeerGone?() }
-                        self.connection?.cancel()
+                        if let c = self.connection { self.cancelStream(c) }
                     }
                 }
                 _ = stats.take()
@@ -353,7 +360,7 @@ final class StreamServer: @unchecked Sendable {
                         guard self.gate.isCurrent(ticket), self.queue.sync(execute: { !self.active && !self.starting }) else { return }
                         self.onFailure?("推流启动失败")
                     }
-                    self.connection?.cancel()
+                    if let c = self.connection { self.cancelStream(c) }
                 }
             }
         }
@@ -409,15 +416,14 @@ final class StreamServer: @unchecked Sendable {
         guard let header = stream.offer(capture) else { return }
         guard let packet = header.packet(capture.buffer) else {
             Log.info("NV12 抓屏缓冲区与协议不符，停止推流")
-            c.cancel()
+            cancelStream(c)
             return
         }
         guard gate.isCurrent(stream.ticket) else { return }
         stats.addRaw(bytes: packet.count)
         c.send(content: packet, completion: .contentProcessed { [weak self] error in
             guard let self, error != nil, self.connection === c, self.generation == header.run else { return }
-            self.gate.disableInput { self.onInputPeerGone?() }
-            c.cancel()
+            self.cancelStream(c)
         })
     }
 
@@ -466,8 +472,7 @@ final class StreamServer: @unchecked Sendable {
                 self.inFlight = max(0, self.inFlight - 1)
                 if let err {
                     Log.info("发送失败：\(err)")
-                    self.gate.disableInput { self.onInputPeerGone?() }
-                    c.cancel()
+                    self.cancelStream(c)
                     return
                 }
                 if !self.deliveredFrame && key {
@@ -514,7 +519,7 @@ final class StreamServer: @unchecked Sendable {
         c.send(content: packet, completion: .contentProcessed { [weak self] error in
             guard let self, self.generation == run, self.connection === c else { return }
             if isCursor { self.cursorBusy = false } else { self.inFlight -= 1 }
-            if error != nil { c.cancel(); return }
+            if error != nil { self.cancelStream(c); return }
             if self.inFlight < self.maxInFlight { self.requestKeyframeOnceAfterDrop() }
         })
     }

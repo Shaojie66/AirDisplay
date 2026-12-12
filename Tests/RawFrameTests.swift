@@ -31,10 +31,15 @@ struct RawFrameTests {
         precondition(RawFrame.parse(invalid) == nil)
         let payload = packet.dropFirst(32)
         precondition(!payload.contains(255), "Do not transmit capture buffer row padding")
-        let pool = RawFramePool()
+        var pool = RawFramePool()
         precondition(pool.unpack(payload.dropLast()) == nil)
         let decoded = pool.unpack(payload)!
         precondition(header.packet(decoded) == packet)
+        let released = { [weak pool] in pool == nil }
+        pool = RawFramePool()
+        precondition(released(), "Displayed buffers must not retain the old stream pool")
+        let fresh = pool.unpack(Data(repeating: 0, count: payload.count))!
+        precondition(header.packet(fresh) != packet && header.packet(decoded) == packet)
         let ack = ControlMessage(kind: .rawPresented, a: header.run, b: header.number).encoded()
         precondition(ack.count == WireFormat.headerSize && RawFrame.parse(ack) == nil)
         let received = ControlMessage(ack)!
